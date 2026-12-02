@@ -135,16 +135,17 @@ export class JobExecutor {
   }
 
   /**
-   * Started jobs the current pass's run-queue read may not show yet: running jobs whose callback has not been entered,
-   * and those entered since the previous pass began. A FIFO job waiting behind its group is counted once it starts.
-   * Inline callbacks run on this process, which the read already counts, so they stop counting once registered.
+   * Started jobs the current pass's run-queue read cannot show yet: running jobs whose callback has not been entered,
+   * and jobs entered since the previous pass began that have not yet registered a child or inline execution. A
+   * registered child exists, so the read counts it whenever it is runnable; an inline job runs on this process. A FIFO
+   * job waiting behind its group is counted once it starts.
    *
    * @returns {number}
    */
   pendingStartCount () {
     let pending = 0
     for (const job of this.jobs) {
-      if (job.status !== 'running' || job.executionMode === 'inline') continue
+      if (job.status !== 'running' || job.executionMode) continue
       if (!job.callbackEntered || job.enteredPass >= this.admissionPass - 1) pending++
     }
     return pending

@@ -315,19 +315,32 @@ admitted = min(previous target, max(0, 3 * cores - runQueue - youngReserved - pe
 - `runQueue` counts every runnable task on the host, from any process, except the
   reader itself.
 - `youngReserved` is what the previous pass's receives asked for, while they are
-  outstanding. An older outstanding receive is a long poll on a queue that was
-  empty, and is not counted.
+  outstanding. An older outstanding receive is a long poll that found nothing
+  ready, and is not counted.
 - `pendingStarts` counts running jobs whose callback has not been entered, and
-  those entered since the previous pass began, because the read may not show them
-  yet. A FIFO job waiting behind its group counts from when it starts. A callback
-  that calls `registerInlineExecution()` stops counting, as it runs on the worker.
+  jobs entered since the previous pass began that have not yet called
+  `registerPid()` or `registerInlineExecution()`. A registered child exists, so
+  the read counts it whenever it is runnable; an inline job runs on the worker. A
+  FIFO job waiting behind its group counts from when it starts.
 
-Where `/proc/loadavg` cannot be read, admission is unchanged. The cap only lowers
-admission. It is not a bound on the run queue: an older poll that returns, a FIFO
-successor, a sleeping job that wakes and other processes all add runnable tasks
-without passing it. Each pass admits exactly what it would have without the cap
-when `3 * cores - runQueue - youngReserved - pendingStarts` is at least the
-previous target. There is no option for it.
+While the cap limits a pass, ready queues are taken in the order they last got a
+receive, oldest first, so every ready queue is reached in turn. Otherwise the order
+is the queue manager's, as before.
+
+Where `/proc/loadavg` cannot be read, admission is unchanged. In any pass, the
+number admitted is what it would have been without the cap when the run queue
+cannot be read or `max(0, 3 * cores - runQueue - youngReserved - pendingStarts)` is
+at least the previous target; the receives sent are then the same. The cap can bind
+below three runnable tasks per core, through the two debits, and a worker allowed
+more than `3 * cores` per pass is capped at that even on an idle host. There is no
+option for it.
+
+The cap only lowers admission. It is not a bound on the run queue. These add
+runnable work without passing it: an older poll that returns its batch; a receive
+already sent that returns after other work has become runnable; a FIFO successor;
+a job that sleeps, or awaits for more than a pass before starting its child, and
+then runs; other workers on the same host spending the same headroom; and every
+other process.
 
 ### Dynamically removing queues
 

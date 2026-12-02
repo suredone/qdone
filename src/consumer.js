@@ -162,6 +162,9 @@ export async function processMessages (queues, callback, options) {
   let maxReturnCount = 0
   // Outstanding receives with the admission pass that sent them, for the run-queue cap.
   const receiveReservations = new Set()
+  // The order queues were last given a receive in, so a pass the run-queue cap limits serves the longest waiting first.
+  const lastReceive = new Map()
+  let receiveSequence = 0
   const listen = async (qname, qrl, maxMessages) => {
     if (opt.verbose) {
       console.error(chalk.blue('Listening on: '), qname)
@@ -275,8 +278,8 @@ export async function processMessages (queues, callback, options) {
     let jobsLeft = targetJobs
 
     // Run queue: a further cap, so one pass adds at most what brings the host to three runnable tasks per core.
-    // Receives sent by the previous pass and jobs started since then may not show in this read yet, so they are
-    // debited. An older outstanding receive is a long poll on a queue that was empty, and is not debited.
+    // Receives sent by the previous pass and jobs started without a process yet may not show in this read, so they
+    // are debited. An older outstanding receive is a long poll that found nothing ready, and is not debited.
     const runQueue = systemMonitor.getRunQueue()
     const pass = jobExecutor.beginAdmissionPass()
     let youngReserved = 0
@@ -293,13 +296,25 @@ export async function processMessages (queues, callback, options) {
     if (opt.verbose) {
       console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs, runQueue, youngReserved, pendingStarts, startHeadroom, jobsLeft })
     }
-    for (const { qname, qrl } of queueManager.getPairs()) {
+    // While the cap binds, ready queues go in the order they last got a receive, so a limited pass reaches each in
+    // turn instead of whichever happens to come first.
+    const pairs = queueManager.getPairs()
+    if (jobsLeft < targetJobs || lastReceive.size > 2 * pairs.length) {
+      const present = new Set(pairs.map(({ qrl }) => qrl))
+      for (const qrl of lastReceive.keys()) if (!present.has(qrl)) lastReceive.delete(qrl)
+    }
+    if (jobsLeft < targetJobs) {
+      const rank = ({ qrl }) => lastReceive.get(qrl) ?? -1
+      pairs.sort((a, b) => rank(a) - rank(b))
+    }
+    for (const { qname, qrl } of pairs) {
       // const qcount = jobExecutor.runningJobCountForQueue(qname)
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
       if (jobsLeft <= 0) break
       if (listeningQrls.has(qrl)) continue
       const maxMessages = Math.min(opt.batchLimit, jobsLeft)
       scheduleListen(qname, qrl, maxMessages)
+      lastReceive.set(qrl, receiveSequence++)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
     }

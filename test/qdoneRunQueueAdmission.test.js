@@ -43,13 +43,15 @@ describe('qdone run-queue admission', () => {
   let visibilityGates
   let holdVisibility
   let maxRunning
+  let autoDeliver
 
   beforeEach(async () => {
     jest.resetModules()
     jest.useFakeTimers()
     // Keep queues in the order they are listed, so tests can say which queue is polled first.
     jest.spyOn(Math, 'random').mockReturnValue(0.5)
-    resource = { free: 1000, load: 0, latency: 1, runQueue: 0, cores: 4 }
+    // children: callbacks register a child PID as SureDone's worker does; jobMs: callbacks finish on their own.
+    resource = { free: 1000, load: 0, latency: 1, runQueue: 0, cores: 4, children: false, jobMs: undefined }
     jest.spyOn(os, 'freemem').mockImplementation(() => resource.free)
     jest.spyOn(os, 'totalmem').mockReturnValue(1000)
     jest.spyOn(os, 'cpus').mockImplementation(() => new Array(resource.cores).fill({}))
@@ -70,6 +72,7 @@ describe('qdone run-queue admission', () => {
     visibilityGates = []
     holdVisibility = false
     maxRunning = 0
+    autoDeliver = new Map()
     jest.spyOn(console, 'error').mockImplementation(frame => {
       if (frame && typeof frame === 'object' && 'pendingStarts' in frame) frames.push(frame)
     })
@@ -83,6 +86,10 @@ describe('qdone run-queue admission', () => {
           const queue = command.input.QueueUrl.split('/').pop().replace('rq-test_', '')
           const receive = { ...pending, queue, max: command.input.MaxNumberOfMessages, pending: true }
           receives.push(receive)
+          if (autoDeliver.has(queue)) {
+            receive.pending = false
+            return { Messages: autoDeliver.get(queue)(receive.max) }
+          }
           abortSignal?.addEventListener('abort', () => {
             pending.reject(Object.assign(new Error('Synthetic receive cancellation'), { name: 'AbortError' }))
           }, { once: true })
@@ -125,8 +132,10 @@ describe('qdone run-queue admission', () => {
       jobs.set(id, pending)
       started.push(id)
       if (inline.has(id)) await attributes.registerInlineExecution()
+      else if (resource.children) attributes.registerPid(100000 + started.length)
       running.add(id)
       maxRunning = Math.max(maxRunning, running.size)
+      if (resource.jobMs !== undefined) setTimeout(pending.resolve, resource.jobMs)
       try {
         await pending.promise
       } finally {
@@ -171,17 +180,13 @@ describe('qdone run-queue admission', () => {
 
   it('fills a burst up to three runnable tasks per core and no further', async () => {
     resource.runQueue = () => running.size
+    resource.children = true
     await start(['hot'])
     expect(sizes('hot')).toEqual([10])
     await deliver(receives[0], batch('a', 10))
     expect(started).toHaveLength(10)
 
-    // The ten children show in the read and are still debited as entered since the previous pass: nothing more.
-    await passes()
-    expect(sizes('hot')).toEqual([10])
-    expect(lastFrame()).toMatchObject({ runQueue: 10, pendingStarts: 10, jobsLeft: 0 })
-
-    // One read later they are only in the run queue, which leaves two of the twelve.
+    // The ten children have registered, so the read counts them once; two of the twelve are left.
     await passes()
     expect(sizes('hot')).toEqual([10, 2])
     expect(lastFrame()).toMatchObject({ runQueue: 10, pendingStarts: 0, startHeadroom: 2, jobsLeft: 2 })
@@ -195,6 +200,20 @@ describe('qdone run-queue admission', () => {
     for (const id of ['a0', 'a1', 'a2', 'a3', 'a4']) jobs.get(id).resolve()
     await passes()
     expect(sizes('hot')).toEqual([10, 2, 5])
+  })
+
+  it('keeps refilling short-lived children every pass, as 2.3.2 does, when the line has room for them', async () => {
+    // Six batch-one queues that always have a message; each child is runnable from its start and lives 450 ms, so
+    // the read sees the previous pass's six, and six more fit under the four-core line of twelve.
+    resource.runQueue = () => running.size
+    resource.children = true
+    resource.jobMs = 450
+    const queues = ['q0', 'q1', 'q2', 'q3', 'q4', 'q5']
+    for (const queue of queues) autoDeliver.set(queue, () => [message(queue + '-' + receives.length)])
+    await start(queues, { batchLimit: 1 })
+    await passes(10)
+    for (const queue of queues) expect(sizes(queue)).toHaveLength(11)
+    expect(maxRunning).toBe(12)
   })
 
   it('without a readable run queue admits the same burst past that line, as 2.3.2 does', async () => {
@@ -252,22 +271,30 @@ describe('qdone run-queue admission', () => {
   })
 
   it('counts a FIFO job waiting behind its group only once it starts', async () => {
-    resource.runQueue = () => running.size
+    // Callbacks that do not register a process, so a start stays debited through the first read after it.
+    resource.external = 0
+    resource.runQueue = () => running.size + resource.external
+    inline.add('b0')
     await start(['hot.fifo'], { fifo: true })
     await deliver(receives[0], batch('a', 10, () => 'one-group'))
     expect(started).toEqual(['a0'])
     expect(consumer.getShutdownStatus()).toMatchObject({ runningJobs: 1, waitingJobs: 9 })
 
+    // Only the running head is debited: 12 - 1 (read) - 1 (entered since the last pass) leaves 10.
     await passes()
-    expect(lastFrame()).toMatchObject({ runQueue: 1, pendingStarts: 1, startHeadroom: 10 })
     expect(sizes('hot.fifo')).toEqual([10, 10])
+    expect(lastFrame()).toMatchObject({ runQueue: 1, pendingStarts: 1, startHeadroom: 10 })
 
-    // The successor starts when its predecessor finishes, and is debited from then.
+    // The successor starts when its predecessor finishes and is debited from then: with an inline job and unrelated
+    // load of 8 the read is 10, and the next receive gets 12 - 10 - 1 = 1.
+    await deliver(receives[1], [message('b0')])
+    resource.external = 8
     jobs.get('a0').resolve()
     await jest.advanceTimersByTimeAsync(1)
-    expect(started).toEqual(['a0', 'a1'])
+    expect(started).toEqual(['a0', 'b0', 'a1'])
     await passes()
-    expect(lastFrame()).toMatchObject({ pendingStarts: 1 })
+    expect(lastFrame()).toMatchObject({ runQueue: 10, pendingStarts: 1, startHeadroom: 1 })
+    expect(sizes('hot.fifo')).toEqual([10, 10, 1])
   })
 
   it('stops debiting an inline callback once it registers, since it runs on the worker itself', async () => {
@@ -275,6 +302,26 @@ describe('qdone run-queue admission', () => {
     await start(['hot'])
     await deliver(receives[0], batch('a', 10))
     expect(started).toHaveLength(10)
+    await passes()
+    expect(lastFrame()).toMatchObject({ runQueue: 0, pendingStarts: 0, startHeadroom: 12 })
+    expect(sizes('hot')).toEqual([10, 10])
+  })
+
+  it('admits no inline work either while unrelated work holds the host at the line', async () => {
+    for (let index = 0; index < 10; index++) inline.add('a' + index)
+    await start(['hot'])
+    await deliver(receives[0], batch('a', 10))
+    resource.runQueue = 12
+    await passes(4)
+    expect(sizes('hot')).toEqual([10])
+    expect(lastFrame()).toMatchObject({ runQueue: 12, pendingStarts: 0, startHeadroom: 0, jobsLeft: 0 })
+  })
+
+  it('does not debit a registered child the read already counts', async () => {
+    resource.children = true
+    await start(['hot', 'other'])
+    await deliver(receives[0], batch('a', 10))
+    receives[1].resolve({ Messages: [] })
     await passes()
     expect(lastFrame()).toMatchObject({ runQueue: 0, pendingStarts: 0, startHeadroom: 12 })
     expect(sizes('hot')).toEqual([10, 10])
@@ -294,6 +341,57 @@ describe('qdone run-queue admission', () => {
     await passes(4)
     expect(maxRunning).toBe(12)
     expect(sizes('c')).toEqual([])
+  })
+
+  it('still runs what receives already sent return when unrelated load rises first (stated residual)', async () => {
+    // The debit stops a second pass spending the same headroom; it cannot take back a receive SQS already has.
+    resource.external = 0
+    resource.runQueue = () => running.size + resource.external
+    await start(['a', 'b', 'c'])
+    expect(receives.map(receive => [receive.queue, receive.max])).toEqual([['a', 10], ['b', 2]])
+    resource.external = 12
+    await deliver(receives[0], batch('a', 10))
+    await deliver(receives[1], batch('b', 2))
+    expect(running.size).toBe(12)
+    await passes(3)
+    expect(sizes('c')).toEqual([])
+    expect(lastFrame()).toMatchObject({ runQueue: 24, jobsLeft: 0 })
+  })
+
+  it('takes turns between ready queues while the cap leaves room for only one', async () => {
+    // Two queues that always return at once, jobs that finish before the next pass, and unrelated load leaving one
+    // slot. Without the turn order the first-listed queue would take every slot.
+    resource.runQueue = 11
+    resource.jobMs = 100
+    autoDeliver.set('hot', () => [message('hot-' + receives.length)])
+    autoDeliver.set('sparse', () => [message('sparse-' + receives.length)])
+    await start(['hot', 'sparse'], { batchLimit: 1, maxConcurrentJobs: 250 })
+    await passes(5)
+    expect(receives.map(receive => receive.queue)).toEqual(['hot', 'sparse', 'hot', 'sparse', 'hot', 'sparse'])
+  })
+
+  it('serves every ready queue once before any queue twice while the cap binds', async () => {
+    resource.runQueue = 10
+    resource.jobMs = 100
+    const queues = ['q0', 'q1', 'q2', 'q3', 'q4']
+    for (const queue of queues) autoDeliver.set(queue, () => [message(queue + '-' + receives.length)])
+    await start(queues, { batchLimit: 1, maxConcurrentJobs: 250 })
+    await passes(4)
+    expect(receives.map(receive => receive.queue)).toEqual(['q0', 'q1', 'q2', 'q3', 'q4', 'q0', 'q1', 'q2', 'q3', 'q4'])
+  })
+
+  it.each([
+    ['cannot be read', undefined],
+    ['leaves room', 0]
+  ])('keeps 2.3.2\'s queue order when the run queue %s and something else limits the pass', async (_label, runQueue) => {
+    // One slot from --max-concurrent-jobs, not from the cap: 2.3.2 takes the queues in the order the queue manager
+    // gives them (fixed to the listed order here), every pass.
+    resource.runQueue = runQueue
+    resource.jobMs = 100
+    for (const queue of ['a', 'b', 'c']) autoDeliver.set(queue, () => [message(queue + '-' + receives.length)])
+    await start(['a', 'b', 'c'], { batchLimit: 1, maxConcurrentJobs: 1 })
+    await passes(3)
+    expect(receives.map(receive => receive.queue)).toEqual(['a', 'a', 'a', 'a'])
   })
 
   it('serves a sparse queue on the next pass while older empty long polls hold more than the line', async () => {
@@ -423,5 +521,6 @@ describe('qdone run-queue admission', () => {
     expect(running.size).toBe(22)
     await passes()
     expect(lastFrame()).toMatchObject({ runQueue: 22, pendingStarts: 10, jobsLeft: 0 })
+    expect(sizes('hot')).toEqual([2, receives[2].max])
   })
 })
