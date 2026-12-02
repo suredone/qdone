@@ -300,6 +300,51 @@ reconciliation still govern recovery, without a durable cross-receipt effect-ord
 or exactly-once guarantee. This fence does not establish a confirmed lease when
 no error is returned. The legacy `worker` implementation is unchanged.
 
+### Concurrent consumer admission
+
+Each pass of the `processMessages()` consumer (every 300 ms) admits at most what
+`--max-concurrent-jobs`, `--max-memory-percent`, event-loop latency and the load
+average allow, as before. On Linux it then caps that number by the host's run
+queue, read from `/proc/loadavg`, so one pass adds at most what brings the host to
+three runnable tasks per core:
+
+```
+admitted = min(previous target, max(0, 3 * cores - runQueue - youngReserved - pendingStarts))
+```
+
+- `runQueue` counts every runnable task on the host, from any process, except the
+  reader itself.
+- `youngReserved` is what the previous pass's receives asked for, while they are
+  outstanding. An outstanding receive older than that is not counted; usually it is
+  a long poll that found nothing ready, but its age is all the worker knows.
+- `pendingStarts` counts running jobs whose callback has not been entered, and
+  jobs entered since the previous pass began that have not yet called
+  `registerPid()` or `registerInlineExecution()`. A registered child exists, so
+  the read counts it whenever it is runnable; an inline job runs on the worker. A
+  FIFO job waiting behind its group counts from when it starts.
+
+While the cap limits a pass, ready queues take turns: each has a place set when it
+last got a receive, or when such a pass first saw it, and the lowest go first. A
+queue off the list keeps its place until places are pruned, which happens when more
+than twice the listed queues plus 100 are held. On any other pass the order is the
+queue manager's, as before.
+
+Where `/proc/loadavg` cannot be read, admission is unchanged. In any pass, the
+number admitted is what it would have been without the cap when the run queue
+cannot be read or `max(0, 3 * cores - runQueue - youngReserved - pendingStarts)` is
+at least the previous target; the receives sent are then the same. The cap can bind
+below three runnable tasks per core, through the two debits, and a worker allowed
+more than `3 * cores` per pass is capped at that even on an idle host. There is no
+option for it.
+
+The cap only lowers admission. It is not a bound on the run queue. These add
+runnable work without passing it: an older poll that returns its batch; a receive
+already sent that returns after other work has become runnable; a FIFO successor;
+a job that sleeps, or awaits for more than a pass before starting its child, and
+then runs; a child that is blocked (for example on disk) at the moment of a read
+and runs just after it; other workers on the same host spending the same headroom; and every
+other process.
+
 ### Dynamically removing queues
 
 If you have workers listening on a dynamic number of queues, then any idle queues will negatively impact how quickly jobs can be dequeued and/or increase the number of unecessary API calls. You can discover which queues are idle using the `idle-queues` command:

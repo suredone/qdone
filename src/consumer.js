@@ -160,6 +160,12 @@ export async function processMessages (queues, callback, options) {
   const activeQrls = new Map()
   const listeningQrls = new Set()
   let maxReturnCount = 0
+  // Outstanding receives with the admission pass that sent them, for the run-queue cap.
+  const receiveReservations = new Set()
+  // Each queue's place in line: set when it gets a receive, or when a pass the run-queue cap limits first sees it.
+  // Such a pass serves the lowest first, so a queue that has waited is not passed by one that just appeared.
+  const turns = new Map()
+  let turnSequence = 0
   const listen = async (qname, qrl, maxMessages) => {
     if (opt.verbose) {
       console.error(chalk.blue('Listening on: '), qname)
@@ -168,11 +174,14 @@ export async function processMessages (queues, callback, options) {
     // ownership so an older batch cannot release a newer pending receive.
     maxReturnCount += maxMessages
     let reservedMessages = maxMessages
+    const reservation = { messages: maxMessages, pass: jobExecutor.admissionPass }
+    receiveReservations.add(reservation)
     /** @returns {void} */
     const releaseReceiveReservation = () => {
       if (!reservedMessages) return
       maxReturnCount -= reservedMessages
       reservedMessages = 0
+      receiveReservations.delete(reservation)
       listeningQrls.delete(qrl)
     }
     listeningQrls.add(qrl)
@@ -269,16 +278,44 @@ export async function processMessages (queues, callback, options) {
     const targetJobs = Math.round(allowedJobs * overallFactor)
     let jobsLeft = targetJobs
 
-    if (opt.verbose) {
-      console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs })
+    // Run queue: a further cap, so one pass adds at most what brings the host to three runnable tasks per core.
+    // Receives sent by the previous pass and jobs started without a process yet may not show in this read, so they
+    // are debited. An outstanding receive older than that is usually a long poll that found nothing ready, and is not.
+    const runQueue = systemMonitor.getRunQueue()
+    const pass = jobExecutor.beginAdmissionPass()
+    let youngReserved = 0
+    for (const reservation of receiveReservations) {
+      if (reservation.pass >= pass - 1) youngReserved += reservation.messages
     }
-    for (const { qname, qrl } of queueManager.getPairs()) {
+    const pendingStarts = jobExecutor.pendingStartCount()
+    let startHeadroom
+    if (runQueue !== undefined) {
+      startHeadroom = 3 * cores - runQueue - youngReserved - pendingStarts
+      jobsLeft = Math.min(targetJobs, Math.max(0, startHeadroom))
+    }
+
+    if (opt.verbose) {
+      console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs, runQueue, youngReserved, pendingStarts, startHeadroom, jobsLeft })
+    }
+    // While the cap binds, ready queues take turns instead of whichever happens to come first winning. A queue keeps
+    // its place while it is briefly off the list; places are only forgotten when far more are kept than are listed.
+    const pairs = queueManager.getPairs()
+    if (turns.size > 2 * pairs.length + 100) {
+      const present = new Set(pairs.map(({ qrl }) => qrl))
+      for (const qrl of turns.keys()) if (!present.has(qrl)) turns.delete(qrl)
+    }
+    if (jobsLeft < targetJobs) {
+      for (const { qrl } of pairs) if (!turns.has(qrl)) turns.set(qrl, turnSequence++)
+      pairs.sort((a, b) => turns.get(a.qrl) - turns.get(b.qrl))
+    }
+    for (const { qname, qrl } of pairs) {
       // const qcount = jobExecutor.runningJobCountForQueue(qname)
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
       if (jobsLeft <= 0) break
       if (listeningQrls.has(qrl)) continue
       const maxMessages = Math.min(opt.batchLimit, jobsLeft)
       scheduleListen(qname, qrl, maxMessages)
+      turns.set(qrl, turnSequence++)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
     }

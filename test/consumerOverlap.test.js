@@ -22,6 +22,7 @@ jest.unstable_mockModule('../src/scheduler/systemMonitor.js', () => ({
   SystemMonitor: class {
     getLatency () { return 1 }
     getLoad () { return 0 }
+    getRunQueue () { return undefined }
     shutdown () {}
   }
 }))

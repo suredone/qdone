@@ -27,6 +27,7 @@ describe('qdone empty-receive cooldown', () => {
     jest.spyOn(SystemMonitor.prototype, 'reportLatency').mockImplementation(() => {})
     jest.spyOn(SystemMonitor.prototype, 'getLatency').mockReturnValue(1)
     jest.spyOn(SystemMonitor.prototype, 'getLoad').mockReturnValue(0)
+    jest.spyOn(SystemMonitor.prototype, 'getRunQueue').mockReturnValue(undefined)
     consumer = (await import('../src/consumer.js'))
     receives = []
     completed = []

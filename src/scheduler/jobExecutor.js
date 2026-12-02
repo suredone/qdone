@@ -57,6 +57,8 @@ export class JobExecutor {
     this.killEscalationPromises = new Set()
     this.maintainPromises = new Set()
     this.backgroundVisibilityWorkers = 0
+    // The consumer's admission pass number; a job records it when its callback is entered.
+    this.admissionPass = 0
     this.maintainVisibility()
     debug({ this: this })
   }
@@ -125,6 +127,28 @@ export class JobExecutor {
 
   runningJobCount () {
     return this.stats.runningJobs
+  }
+
+  /** Starts an admission pass; call it right after the pass reads the run queue. @returns {number} */
+  beginAdmissionPass () {
+    return ++this.admissionPass
+  }
+
+  /**
+   * Started jobs the current pass's run-queue read cannot show yet: running jobs whose callback has not been entered,
+   * and jobs entered since the previous pass began that have not yet registered a child or inline execution. A
+   * registered child exists, so the read counts it whenever it is runnable; an inline job runs on this process. A FIFO
+   * job waiting behind its group is counted once it starts.
+   *
+   * @returns {number}
+   */
+  pendingStartCount () {
+    let pending = 0
+    for (const job of this.jobs) {
+      if (job.status !== 'running' || job.executionMode) continue
+      if (!job.callbackEntered || job.enteredPass >= this.admissionPass - 1) pending++
+    }
+    return pending
   }
 
   /**
@@ -932,6 +956,7 @@ export class JobExecutor {
         }
       }
       job.callbackEntered = true
+      job.enteredPass = this.admissionPass
       const result = await job.callback(queue, job.payload, attributes)
       if (job.killed) throw new Error('Job callback resolved after process termination was requested')
       debug('executeJob callback finished', { payload: job.payload, result })

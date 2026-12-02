@@ -4,6 +4,21 @@
  */
 
 import os from 'os'
+import { readFileSync } from 'fs'
+
+/**
+ * Field four of /proc/loadavg is "runnable/total" at the moment of the read. The reader is runnable while it reads, so
+ * it is not counted. Returns undefined when the text does not have that shape.
+ *
+ * @param {string} text
+ * @returns {number|undefined}
+ */
+export function parseRunQueue (text) {
+  const field = String(text).trim().split(/\s+/)[3]
+  const match = /^(\d+)\/\d+$/.exec(field || '')
+  if (!match) return undefined
+  return Math.max(0, Number(match[1]) - 1)
+}
 
 export class SystemMonitor {
   constructor (reportCallback, reportSeconds = 1) {
@@ -86,6 +101,20 @@ export class SystemMonitor {
 
   getLoad () {
     return this.instantaneousLoad
+  }
+
+  /**
+   * Tasks runnable on the host right now, every process and thread included. Undefined where /proc/loadavg does not
+   * exist (macOS) or cannot be read, and then the consumer admits as if this signal did not exist.
+   *
+   * @returns {number|undefined}
+   */
+  getRunQueue () {
+    try {
+      return parseRunQueue(readFileSync('/proc/loadavg', 'utf8'))
+    } catch (e) {
+      return undefined
+    }
   }
 
   shutdown () {

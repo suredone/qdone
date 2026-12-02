@@ -43,6 +43,7 @@ describe('qdone pending receives during shutdown', () => {
     jest.spyOn(SystemMonitor.prototype, 'reportLatency').mockImplementation(() => {})
     jest.spyOn(SystemMonitor.prototype, 'getLatency').mockReturnValue(1)
     jest.spyOn(SystemMonitor.prototype, 'getLoad').mockReturnValue(0)
+    jest.spyOn(SystemMonitor.prototype, 'getRunQueue').mockReturnValue(undefined)
     jest.spyOn(console, 'log').mockImplementation(() => {})
     jest.spyOn(console, 'error').mockImplementation(() => {})
     consumer = (await import('../src/consumer.js'))
