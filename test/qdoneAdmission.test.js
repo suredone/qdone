@@ -22,7 +22,12 @@ function message (id, group = id) {
   }
 }
 
-describe('qdone admission custody', () => {
+// Every case runs twice: with the run queue unreadable (2.3.2's admission, literally), and with an idle host whose
+// three-per-core line (12 here) is never the binding limit for a four-job worker.
+describe.each([
+  ['an unreadable run queue', undefined],
+  ['an idle run queue', 0]
+])('qdone admission custody with %s', (_label, idleRunQueue) => {
   let consumer
   let receives
   let jobs
@@ -37,7 +42,7 @@ describe('qdone admission custody', () => {
   beforeEach(async () => {
     jest.resetModules()
     jest.useFakeTimers()
-    resource = { free: 1000, load: 0, latency: 1 }
+    resource = { free: 1000, load: 0, latency: 1, runQueue: idleRunQueue }
     jest.spyOn(os, 'freemem').mockImplementation(() => resource.free)
     jest.spyOn(os, 'totalmem').mockReturnValue(1000)
     jest.spyOn(os, 'cpus').mockReturnValue([{}, {}, {}, {}])
@@ -46,6 +51,7 @@ describe('qdone admission custody', () => {
     jest.spyOn(SystemMonitor.prototype, 'reportLatency').mockImplementation(() => {})
     jest.spyOn(SystemMonitor.prototype, 'getLatency').mockImplementation(() => resource.latency)
     jest.spyOn(SystemMonitor.prototype, 'getLoad').mockImplementation(() => resource.load)
+    jest.spyOn(SystemMonitor.prototype, 'getRunQueue').mockImplementation(() => resource.runQueue)
     consumer = (await import('../src/consumer.js'))
     receives = []
     jobs = new Map()

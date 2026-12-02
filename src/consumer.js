@@ -160,6 +160,8 @@ export async function processMessages (queues, callback, options) {
   const activeQrls = new Map()
   const listeningQrls = new Set()
   let maxReturnCount = 0
+  // Outstanding receives with the admission pass that sent them, for the run-queue cap.
+  const receiveReservations = new Set()
   const listen = async (qname, qrl, maxMessages) => {
     if (opt.verbose) {
       console.error(chalk.blue('Listening on: '), qname)
@@ -168,11 +170,14 @@ export async function processMessages (queues, callback, options) {
     // ownership so an older batch cannot release a newer pending receive.
     maxReturnCount += maxMessages
     let reservedMessages = maxMessages
+    const reservation = { messages: maxMessages, pass: jobExecutor.admissionPass }
+    receiveReservations.add(reservation)
     /** @returns {void} */
     const releaseReceiveReservation = () => {
       if (!reservedMessages) return
       maxReturnCount -= reservedMessages
       reservedMessages = 0
+      receiveReservations.delete(reservation)
       listeningQrls.delete(qrl)
     }
     listeningQrls.add(qrl)
@@ -269,8 +274,24 @@ export async function processMessages (queues, callback, options) {
     const targetJobs = Math.round(allowedJobs * overallFactor)
     let jobsLeft = targetJobs
 
+    // Run queue: a further cap, so one pass adds at most what brings the host to three runnable tasks per core.
+    // Receives sent by the previous pass and jobs started since then may not show in this read yet, so they are
+    // debited. An older outstanding receive is a long poll on a queue that was empty, and is not debited.
+    const runQueue = systemMonitor.getRunQueue()
+    const pass = jobExecutor.beginAdmissionPass()
+    let youngReserved = 0
+    for (const reservation of receiveReservations) {
+      if (reservation.pass >= pass - 1) youngReserved += reservation.messages
+    }
+    const pendingStarts = jobExecutor.pendingStartCount()
+    let startHeadroom
+    if (runQueue !== undefined) {
+      startHeadroom = 3 * cores - runQueue - youngReserved - pendingStarts
+      jobsLeft = Math.min(targetJobs, Math.max(0, startHeadroom))
+    }
+
     if (opt.verbose) {
-      console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs })
+      console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs, runQueue, youngReserved, pendingStarts, startHeadroom, jobsLeft })
     }
     for (const { qname, qrl } of queueManager.getPairs()) {
       // const qcount = jobExecutor.runningJobCountForQueue(qname)

@@ -300,6 +300,35 @@ reconciliation still govern recovery, without a durable cross-receipt effect-ord
 or exactly-once guarantee. This fence does not establish a confirmed lease when
 no error is returned. The legacy `worker` implementation is unchanged.
 
+### Concurrent consumer admission
+
+Each pass of the `processMessages()` consumer (every 300 ms) admits at most what
+`--max-concurrent-jobs`, `--max-memory-percent`, event-loop latency and the load
+average allow, as before. On Linux it then caps that number by the host's run
+queue, read from `/proc/loadavg`, so one pass adds at most what brings the host to
+three runnable tasks per core:
+
+```
+admitted = min(previous target, max(0, 3 * cores - runQueue - youngReserved - pendingStarts))
+```
+
+- `runQueue` counts every runnable task on the host, from any process, except the
+  reader itself.
+- `youngReserved` is what the previous pass's receives asked for, while they are
+  outstanding. An older outstanding receive is a long poll on a queue that was
+  empty, and is not counted.
+- `pendingStarts` counts running jobs whose callback has not been entered, and
+  those entered since the previous pass began, because the read may not show them
+  yet. A FIFO job waiting behind its group counts from when it starts. A callback
+  that calls `registerInlineExecution()` stops counting, as it runs on the worker.
+
+Where `/proc/loadavg` cannot be read, admission is unchanged. The cap only lowers
+admission. It is not a bound on the run queue: an older poll that returns, a FIFO
+successor, a sleeping job that wakes and other processes all add runnable tasks
+without passing it. Each pass admits exactly what it would have without the cap
+when `3 * cores - runQueue - youngReserved - pendingStarts` is at least the
+previous target. There is no option for it.
+
 ### Dynamically removing queues
 
 If you have workers listening on a dynamic number of queues, then any idle queues will negatively impact how quickly jobs can be dequeued and/or increase the number of unecessary API calls. You can discover which queues are idle using the `idle-queues` command:
