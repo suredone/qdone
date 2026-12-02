@@ -162,9 +162,10 @@ export async function processMessages (queues, callback, options) {
   let maxReturnCount = 0
   // Outstanding receives with the admission pass that sent them, for the run-queue cap.
   const receiveReservations = new Set()
-  // The order queues were last given a receive in, so a pass the run-queue cap limits serves the longest waiting first.
-  const lastReceive = new Map()
-  let receiveSequence = 0
+  // Each queue's place in line: set when it gets a receive, or when a pass the run-queue cap limits first sees it.
+  // Such a pass serves the lowest first, so a queue that has waited is not passed by one that just appeared.
+  const turns = new Map()
+  let turnSequence = 0
   const listen = async (qname, qrl, maxMessages) => {
     if (opt.verbose) {
       console.error(chalk.blue('Listening on: '), qname)
@@ -279,7 +280,7 @@ export async function processMessages (queues, callback, options) {
 
     // Run queue: a further cap, so one pass adds at most what brings the host to three runnable tasks per core.
     // Receives sent by the previous pass and jobs started without a process yet may not show in this read, so they
-    // are debited. An older outstanding receive is a long poll that found nothing ready, and is not debited.
+    // are debited. An outstanding receive older than that is usually a long poll that found nothing ready, and is not.
     const runQueue = systemMonitor.getRunQueue()
     const pass = jobExecutor.beginAdmissionPass()
     let youngReserved = 0
@@ -296,16 +297,16 @@ export async function processMessages (queues, callback, options) {
     if (opt.verbose) {
       console.error({ maxConcurrentJobs: opt.maxConcurrentJobs, maxReturnCount, activeJobs, runningJobs, allowedJobs, maxLatency, latencyFactor, freememFactor, loadFactor, overallFactor, targetJobs, runQueue, youngReserved, pendingStarts, startHeadroom, jobsLeft })
     }
-    // While the cap binds, ready queues go in the order they last got a receive, so a limited pass reaches each in
-    // turn instead of whichever happens to come first.
+    // While the cap binds, ready queues take turns instead of whichever happens to come first winning. A queue keeps
+    // its place while it is briefly off the list; places are only forgotten when far more are kept than are listed.
     const pairs = queueManager.getPairs()
-    if (jobsLeft < targetJobs || lastReceive.size > 2 * pairs.length) {
+    if (turns.size > 2 * pairs.length + 100) {
       const present = new Set(pairs.map(({ qrl }) => qrl))
-      for (const qrl of lastReceive.keys()) if (!present.has(qrl)) lastReceive.delete(qrl)
+      for (const qrl of turns.keys()) if (!present.has(qrl)) turns.delete(qrl)
     }
     if (jobsLeft < targetJobs) {
-      const rank = ({ qrl }) => lastReceive.get(qrl) ?? -1
-      pairs.sort((a, b) => rank(a) - rank(b))
+      for (const { qrl } of pairs) if (!turns.has(qrl)) turns.set(qrl, turnSequence++)
+      pairs.sort((a, b) => turns.get(a.qrl) - turns.get(b.qrl))
     }
     for (const { qname, qrl } of pairs) {
       // const qcount = jobExecutor.runningJobCountForQueue(qname)
@@ -314,7 +315,7 @@ export async function processMessages (queues, callback, options) {
       if (listeningQrls.has(qrl)) continue
       const maxMessages = Math.min(opt.batchLimit, jobsLeft)
       scheduleListen(qname, qrl, maxMessages)
-      lastReceive.set(qrl, receiveSequence++)
+      turns.set(qrl, turnSequence++)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
     }

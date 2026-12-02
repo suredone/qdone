@@ -315,16 +315,17 @@ admitted = min(previous target, max(0, 3 * cores - runQueue - youngReserved - pe
 - `runQueue` counts every runnable task on the host, from any process, except the
   reader itself.
 - `youngReserved` is what the previous pass's receives asked for, while they are
-  outstanding. An older outstanding receive is a long poll that found nothing
-  ready, and is not counted.
+  outstanding. An outstanding receive older than that is not counted; usually it is
+  a long poll that found nothing ready, but its age is all the worker knows.
 - `pendingStarts` counts running jobs whose callback has not been entered, and
   jobs entered since the previous pass began that have not yet called
   `registerPid()` or `registerInlineExecution()`. A registered child exists, so
   the read counts it whenever it is runnable; an inline job runs on the worker. A
   FIFO job waiting behind its group counts from when it starts.
 
-While the cap limits a pass, ready queues are taken in the order they last got a
-receive, oldest first, so every ready queue is reached in turn. Otherwise the order
+While the cap limits a pass, ready queues take turns: each has a place set when it
+last got a receive, or when such a pass first saw it, and the lowest go first. A
+queue keeps its place while it is briefly off the list. On any other pass the order
 is the queue manager's, as before.
 
 Where `/proc/loadavg` cannot be read, admission is unchanged. In any pass, the
@@ -339,7 +340,8 @@ The cap only lowers admission. It is not a bound on the run queue. These add
 runnable work without passing it: an older poll that returns its batch; a receive
 already sent that returns after other work has become runnable; a FIFO successor;
 a job that sleeps, or awaits for more than a pass before starting its child, and
-then runs; other workers on the same host spending the same headroom; and every
+then runs; a child that is blocked (for example on disk) at the moment of a read
+and runs just after it; other workers on the same host spending the same headroom; and every
 other process.
 
 ### Dynamically removing queues

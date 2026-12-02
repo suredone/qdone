@@ -380,6 +380,24 @@ describe('qdone run-queue admission', () => {
     expect(receives.map(receive => receive.queue)).toEqual(['q0', 'q1', 'q2', 'q3', 'q4', 'q0', 'q1', 'q2', 'q3', 'q4'])
   })
 
+  it('keeps a waiting queue ahead of queues that leave the list and come back', async () => {
+    // Two competitors take turns being listed (as discovery or the icehouse can do), one slot per pass. Before, a
+    // competitor that came back was ranked as never served and passed the queue that stayed, every pass.
+    const { QueueManager } = (await import('../src/scheduler/queueManager.js'))
+    let listing = 0
+    jest.spyOn(QueueManager.prototype, 'getPairs').mockImplementation(function () {
+      const competitor = listing++ % 2 ? 'b' : 'a'
+      return this.selectedPairs.filter(({ qname }) => qname.endsWith('_ready') || qname.endsWith('_' + competitor))
+    })
+    resource.runQueue = 11
+    resource.jobMs = 100
+    for (const queue of ['ready', 'a', 'b']) autoDeliver.set(queue, () => [message(queue + '-' + receives.length)])
+    await start(['ready', 'a', 'b'])
+    await passes(7)
+    // Each queue is served in the order of its last turn, so the one that stays waits behind at most the two others.
+    expect(receives.map(receive => receive.queue)).toEqual(['ready', 'ready', 'b', 'a', 'ready', 'a', 'b', 'ready'])
+  })
+
   it.each([
     ['cannot be read', undefined],
     ['leaves room', 0]
