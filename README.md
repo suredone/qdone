@@ -325,8 +325,9 @@ admitted = min(previous target, max(0, 3 * cores - runQueue - youngReserved - pe
 
 While the cap limits a pass, ready queues take turns: each has a place set when it
 last got a receive, or when such a pass first saw it, and the lowest go first. A
-queue keeps its place while it is briefly off the list. On any other pass the order
-is the queue manager's, as before.
+queue off the list keeps its place until places are pruned, which happens when more
+than twice the listed queues plus 100 are held. On any other pass the order is the
+queue manager's, as before.
 
 Where `/proc/loadavg` cannot be read, admission is unchanged. In any pass, the
 number admitted is what it would have been without the cap when the run queue
