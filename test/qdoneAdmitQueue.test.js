@@ -179,6 +179,27 @@ describe('qdone queue admission check', () => {
     expect(receivesFor('silent.fifo')).toHaveLength(1)
   })
 
+  it('admits the queue when the check returns a promise, and catches its rejection', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      await start(4, ['rejected.fifo', 'pending.fifo'], {
+        batchLimit: 1,
+        admitQueue: async qname => {
+          if (qname.endsWith('_rejected.fifo')) throw new Error('Synthetic asynchronous admission failure')
+          return false
+        }
+      })
+      await Promise.resolve()
+      expect(receivesFor('rejected.fifo')).toHaveLength(1)
+      expect(receivesFor('pending.fifo')).toHaveLength(1)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
   it('leaves every queue admitted without a check', async () => {
     await start(4, ['plain.fifo'], { batchLimit: 1 })
     expect(receivesFor('plain.fifo')).toHaveLength(1)

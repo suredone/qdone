@@ -86,13 +86,19 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
 /**
  * Asks the embedder's admitQueue(qname, qrl) whether this queue may be received from in this pass. Only an explicit
  * false declines it; a queue that is declined keeps its place and is asked again on the next pass, with no icehouse
- * back-off. The check runs on every pass, so it must be synchronous and cheap. A check that throws admits the queue.
+ * back-off. The check runs on every pass, so it must be synchronous and cheap. A check that throws, or returns a
+ * promise, admits the queue; a rejected promise is caught.
  * @returns {boolean}
  */
 export function admitsQueue (opt, qname, qrl) {
   if (!opt.admitQueue) return true
   try {
-    return opt.admitQueue(qname, qrl) !== false
+    const answer = opt.admitQueue(qname, qrl)
+    if (typeof answer?.then === 'function') {
+      answer.then(undefined, e => debug('admitQueue failed; admitting', qname, e))
+      return true
+    }
+    return answer !== false
   } catch (e) {
     debug('admitQueue failed; admitting', qname, e)
     return true

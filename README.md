@@ -289,9 +289,9 @@ receive, the consumer calls it with the queue's full name and URL. When it retur
 their receive count and visibility, and the slots go to the next queue. The queue
 keeps its place and is asked again on the next pass, about 300 ms later, without
 icehouse back-off. Any other return value admits the queue, and so does a check
-that throws. The check runs on every pass for every listed queue, so it must be
-synchronous and cheap, for example a read of state the embedder refreshes on its
-own timer.
+that throws or returns a promise (a rejected one is caught). The check runs on
+every pass for every listed queue, so it must be synchronous and cheap, for example
+a read of state the embedder refreshes on its own timer.
 
 ### Concurrent consumer receipt loss
 
