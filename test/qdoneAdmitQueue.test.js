@@ -200,6 +200,51 @@ describe('qdone queue admission check', () => {
     }
   })
 
+  it('reports each admitted receive once, with the messages it handed to jobs, before they start', async () => {
+    const reports = []
+    await start(4, ['busy.fifo', 'idle.fifo'], {
+      batchLimit: 1,
+      receivedFromQueue: (qname, qrl, count) => reports.push([qname.replace('admission-test_', ''), count, [...started]])
+    })
+    const busy = receives.indexOf(receivesFor('busy.fifo')[0])
+    const idle = receives.indexOf(receivesFor('idle.fifo')[0])
+    await deliver(busy, [message('first')])
+    await deliver(idle, [])
+    expect(reports).toEqual([['busy.fifo', 1, []], ['idle.fifo', 0, ['first']]])
+  })
+
+  it('reports a failed receive as nothing received', async () => {
+    const reports = []
+    await start(4, ['broken.fifo'], {
+      batchLimit: 1,
+      receivedFromQueue: (qname, qrl, count) => reports.push(count)
+    })
+    receives[0].reject(Object.assign(new Error('Synthetic receive failure'), { name: 'ServiceUnavailable' }))
+    await jest.advanceTimersByTimeAsync(1)
+    expect(reports).toEqual([0])
+  })
+
+  it('keeps receiving when the receive report throws or rejects', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      await start(4, ['thrown.fifo', 'rejected.fifo'], {
+        batchLimit: 1,
+        receivedFromQueue: qname => {
+          if (qname.endsWith('_thrown.fifo')) throw new Error('Synthetic report failure')
+          return Promise.reject(new Error('Synthetic asynchronous report failure'))
+        }
+      })
+      await deliver(receives.indexOf(receivesFor('thrown.fifo')[0]), [message('first')])
+      await deliver(receives.indexOf(receivesFor('rejected.fifo')[0]), [message('second')])
+      await jest.advanceTimersByTimeAsync(0)
+      expect(started).toEqual(['first', 'second'])
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
   it('leaves every queue admitted without a check', async () => {
     await start(4, ['plain.fifo'], { batchLimit: 1 })
     expect(receivesFor('plain.fifo')).toHaveLength(1)
@@ -209,5 +254,6 @@ describe('qdone queue admission check', () => {
     const { getOptionsWithDefaults } = await import('../src/defaults.js')
     expect(() => getOptionsWithDefaults({ admitQueue: 'bulk_database_*' })).toThrow('admitQueue must be a function.')
     expect(getOptionsWithDefaults({}).admitQueue).toBeUndefined()
+    expect(() => getOptionsWithDefaults({ receivedFromQueue: true })).toThrow('receivedFromQueue must be a function.')
   })
 })

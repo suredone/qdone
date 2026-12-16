@@ -293,6 +293,12 @@ that throws or returns a promise (a rejected one is caught). The check runs on
 every pass for every listed queue, so it must be synchronous and cheap, for example
 a read of state the embedder refreshes on its own timer.
 
+An embedder that counts what it admits can also pass `receivedFromQueue(qname, qrl, count)`.
+The consumer calls it once for each receive, with the number of messages that receive
+handed to jobs, before those jobs start. The count is 0 for an empty receive, a failed
+one, and one whose messages are left for another worker because shutdown began. A
+hook that throws or rejects does not affect the receive.
+
 ### Concurrent consumer receipt loss
 
 The concurrent `processMessages()` consumer skips a callback which has not entered

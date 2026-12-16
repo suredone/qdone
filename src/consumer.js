@@ -105,6 +105,21 @@ export function admitsQueue (opt, qname, qrl) {
   }
 }
 
+/**
+ * Tells the embedder's receivedFromQueue(qname, qrl, count) how an admitted receive ended: the number of messages it
+ * handed to jobs, or 0 for an empty receive, a failed one, or one whose messages are left for another worker at
+ * shutdown. It is called once per receive, before those jobs start, and never fails the receive.
+ */
+export function notifyReceived (opt, qname, qrl, count) {
+  if (!opt.receivedFromQueue) return
+  try {
+    const answer = opt.receivedFromQueue(qname, qrl, count)
+    if (typeof answer?.then === 'function') answer.then(undefined, e => debug('receivedFromQueue failed', qname, e))
+  } catch (e) {
+    debug('receivedFromQueue failed', qname, e)
+  }
+}
+
 //
 // Consumer
 //
@@ -200,10 +215,18 @@ export async function processMessages (queues, callback, options) {
     listeningQrls.add(qrl)
     const receiveController = new AbortController()
     receiveControllers.add(receiveController)
+    let notified = false
+    const notify = count => {
+      if (notified) return
+      notified = true
+      notifyReceived(opt, qname, qrl, count)
+    }
     try {
       const messages = await getMessages(qrl, opt, maxMessages, receiveController.signal)
       receiveControllers.delete(receiveController)
-      if (!shutdownRequested || opt.drainPendingReceives) {
+      const runsMessages = !shutdownRequested || opt.drainPendingReceives
+      notify(runsMessages ? messages.length : 0)
+      if (runsMessages) {
         if (messages.length) {
           activeQrls.set(qrl, (activeQrls.get(qrl) || 0) + 1)
           const execution = jobExecutor.executeJobs(messages, callback, qname, qrl)
@@ -241,6 +264,7 @@ export async function processMessages (queues, callback, options) {
         }))
       }
     } finally {
+      notify(0)
       // Always release the accounting, whatever happened above.
       receiveControllers.delete(receiveController)
       releaseReceiveReservation()
