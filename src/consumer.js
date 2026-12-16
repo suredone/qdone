@@ -83,6 +83,22 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
   return response.Messages || []
 }
 
+/**
+ * Asks the embedder's admitQueue(qname, qrl) whether this queue may be received from in this pass. Only an explicit
+ * false declines it; a queue that is declined keeps its place and is asked again on the next pass, with no icehouse
+ * back-off. The check runs on every pass, so it must be synchronous and cheap. A check that throws admits the queue.
+ * @returns {boolean}
+ */
+export function admitsQueue (opt, qname, qrl) {
+  if (!opt.admitQueue) return true
+  try {
+    return opt.admitQueue(qname, qrl) !== false
+  } catch (e) {
+    debug('admitQueue failed; admitting', qname, e)
+    return true
+  }
+}
+
 //
 // Consumer
 //
@@ -277,6 +293,8 @@ export async function processMessages (queues, callback, options) {
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
       if (jobsLeft <= 0) break
       if (listeningQrls.has(qrl)) continue
+      // A declined queue gets no receive, so its messages are untouched and its slots go to the next queue.
+      if (!admitsQueue(opt, qname, qrl)) continue
       const maxMessages = Math.min(opt.batchLimit, jobsLeft)
       scheduleListen(qname, qrl, maxMessages)
       jobsLeft -= maxMessages

@@ -169,6 +169,7 @@ export function getOptionsWithDefaults (options) {
 
     // Dependency injection
     Redis: options.Redis,
+    admitQueue: options.admitQueue,
     forceKillDelayMs: options.forceKillDelayMs,
     forceSignalTimeoutMs: options.forceSignalTimeoutMs,
     killProcessGroup: options.killProcessGroup,
@@ -185,6 +186,9 @@ export function getOptionsWithDefaults (options) {
   if (opt.emptyReceiveBackoffSeconds !== undefined &&
     (!Number.isInteger(opt.emptyReceiveBackoffSeconds) || opt.emptyReceiveBackoffSeconds < 1 || opt.emptyReceiveBackoffSeconds > 120)) {
     throw new Error('emptyReceiveBackoffSeconds must be an integer between 1 and 120.')
+  }
+  if (opt.admitQueue !== undefined && typeof opt.admitQueue !== 'function') {
+    throw new Error('admitQueue must be a function.')
   }
   opt.cacheTtlSeconds = validateInteger(opt, 'cacheTtlSeconds')
   opt.messageRetentionPeriod = validateInteger(opt, 'messageRetentionPeriod')
