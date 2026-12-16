@@ -167,7 +167,7 @@ describe('qdone queue admission check', () => {
     expect(started).toEqual(['first'])
   })
 
-  it('admits the queue when the check throws or returns anything but false', async () => {
+  it('admits the queue when the check throws or returns undefined', async () => {
     await start(4, ['thrown.fifo', 'silent.fifo'], {
       batchLimit: 1,
       admitQueue: qname => {
@@ -177,6 +177,90 @@ describe('qdone queue admission check', () => {
     })
     expect(receivesFor('thrown.fifo')).toHaveLength(1)
     expect(receivesFor('silent.fifo')).toHaveLength(1)
+  })
+
+  it('declines a queue whose check returns 0, as it does for false', async () => {
+    await start(4, ['zero.fifo', 'false.fifo', 'open.fifo'], {
+      batchLimit: 1,
+      admitQueue: qname => {
+        if (qname.endsWith('_zero.fifo')) return 0
+        return !qname.endsWith('_false.fifo')
+      }
+    })
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(receivesFor('zero.fifo')).toHaveLength(0)
+    expect(receivesFor('false.fifo')).toHaveLength(0)
+    expect(receivesFor('open.fifo')).toHaveLength(1)
+  })
+
+  it('asks a queue for at most the number its check returns', async () => {
+    await start(30, ['one.fifo', 'three.fifo', 'open.fifo'], {
+      batchLimit: 10,
+      admitQueue: qname => {
+        if (qname.endsWith('_one.fifo')) return 1
+        if (qname.endsWith('_three.fifo')) return 3
+        return true
+      }
+    })
+    expect(receivesFor('one.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([1])
+    expect(receivesFor('three.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([3])
+    expect(receivesFor('open.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([10])
+    // Only the capped sizes are reserved: the next pass sees 14 of the 30 slots held by pending receives.
+    await jest.advanceTimersByTimeAsync(350)
+    expect(frames.at(-1).maxReturnCount).toBe(14)
+  })
+
+  it('reserves only the capped size, so the slots it leaves go to the next queue', async () => {
+    let nextOpen = false
+    await start(4, ['capped.fifo', 'next.fifo'], {
+      batchLimit: 4,
+      admitQueue: qname => (qname.endsWith('_capped.fifo') ? 1 : nextOpen)
+    })
+    expect(receivesFor('capped.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([1])
+    expect(receivesFor('next.fifo')).toHaveLength(0)
+    nextOpen = true
+    await jest.advanceTimersByTimeAsync(350)
+    // The capped receive holds 1 of the 4 slots while it is pending, so the next queue may ask for the other 3.
+    expect(receivesFor('next.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([3])
+  })
+
+  it('never asks for more than the batch limit or the slots left, whatever number the check returns', async () => {
+    await start(4, ['large.fifo'], { batchLimit: 10, admitQueue: () => 25 })
+    expect(receivesFor('large.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([4])
+  })
+
+  it('reports a capped receive with the messages it handed to jobs', async () => {
+    const reported = []
+    await start(10, ['capped.fifo'], {
+      batchLimit: 10,
+      admitQueue: () => 2,
+      receivedFromQueue: (qname, qrl, count) => reported.push([qname, count])
+    })
+    expect(receivesFor('capped.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([2])
+    await deliver(0, [message('first', 'a'), message('second', 'b')])
+    expect(reported).toEqual([['admission-test_capped.fifo', 2]])
+    expect(started).toEqual(['first', 'second'])
+  })
+
+  it('admits with no cap when the check returns true or anything that is not false, 0 or a whole number', async () => {
+    const answers = {
+      'true.fifo': true,
+      'undefined.fifo': undefined,
+      'null.fifo': null,
+      'string.fifo': '3',
+      'object.fifo': {},
+      'negative.fifo': -1,
+      'nan.fifo': NaN,
+      'fraction.fifo': 2.5,
+      'infinite.fifo': Infinity
+    }
+    await start(100, Object.keys(answers), {
+      batchLimit: 10,
+      admitQueue: qname => answers[qname.replace('admission-test_', '')]
+    })
+    for (const name of Object.keys(answers)) {
+      expect([name, receivesFor(name).map(receive => receive.input.MaxNumberOfMessages)]).toEqual([name, [10]])
+    }
   })
 
   it('admits the queue when the check returns a promise, and catches its rejection', async () => {

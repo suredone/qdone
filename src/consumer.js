@@ -84,24 +84,26 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
 }
 
 /**
- * Asks the embedder's admitQueue(qname, qrl) whether this queue may be received from in this pass. Only an explicit
- * false declines it; a queue that is declined keeps its place and is asked again on the next pass, with no icehouse
- * back-off. The check runs on every pass, so it must be synchronous and cheap. A check that throws, or returns a
- * promise, admits the queue; a rejected promise is caught.
- * @returns {boolean}
+ * Asks the embedder's admitQueue(qname, qrl) how many messages this queue may be asked for in this pass. false or 0
+ * declines it: the queue keeps its place and is asked again on the next pass, with no icehouse back-off. A whole number
+ * n of 1 or more caps the receive at n messages. Any other answer admits the queue with no cap, as does a check that
+ * throws or returns a promise (a rejected one is caught). The check runs on every pass, so it must be synchronous and
+ * cheap.
+ * @returns {number} 0 to skip the queue, otherwise the most messages to ask it for (Infinity for no cap)
  */
-export function admitsQueue (opt, qname, qrl) {
-  if (!opt.admitQueue) return true
+export function queueAllowance (opt, qname, qrl) {
+  if (!opt.admitQueue) return Infinity
   try {
     const answer = opt.admitQueue(qname, qrl)
     if (typeof answer?.then === 'function') {
       answer.then(undefined, e => debug('admitQueue failed; admitting', qname, e))
-      return true
+      return Infinity
     }
-    return answer !== false
+    if (answer === false || answer === 0) return 0
+    return Number.isSafeInteger(answer) && answer > 0 ? answer : Infinity
   } catch (e) {
     debug('admitQueue failed; admitting', qname, e)
-    return true
+    return Infinity
   }
 }
 
@@ -324,8 +326,10 @@ export async function processMessages (queues, callback, options) {
       if (jobsLeft <= 0) break
       if (listeningQrls.has(qrl)) continue
       // A declined queue gets no receive, so its messages are untouched and its slots go to the next queue.
-      if (!admitsQueue(opt, qname, qrl)) continue
-      const maxMessages = Math.min(opt.batchLimit, jobsLeft)
+      const allowance = queueAllowance(opt, qname, qrl)
+      if (allowance === 0) continue
+      // The capped size is the one reserved against the worker's slots and charged to this pass.
+      const maxMessages = Math.min(opt.batchLimit, jobsLeft, allowance)
       scheduleListen(qname, qrl, maxMessages)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })

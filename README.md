@@ -284,14 +284,19 @@ requests are stalled or their outcomes are uncertain.
 ### Concurrent consumer queue admission
 
 An embedder can pass `admitQueue(qname, qrl)` to `processMessages()`. Before each
-receive, the consumer calls it with the queue's full name and URL. When it returns
-`false`, the consumer sends that queue no receive in this pass. Its messages keep
-their receive count and visibility, and the slots go to the next queue. The queue
-keeps its place and is asked again on the next pass, about 300 ms later, without
-icehouse back-off. Any other return value admits the queue, and so does a check
-that throws or returns a promise (a rejected one is caught). The check runs on
-every pass for every listed queue, so it must be synchronous and cheap, for example
-a read of state the embedder refreshes on its own timer.
+receive, the consumer calls it with the queue's full name and URL, and the answer
+says how many messages the queue may be asked for:
+
+| Answer | Effect |
+|---|---|
+| `false` or `0` | No receive in this pass. The queue's messages keep their receive count and visibility, and the slots go to the next queue. The queue keeps its place and is asked again on the next pass, about 300 ms later, without icehouse back-off |
+| A whole number `n` of 1 or more | The receive asks for at most `n` messages: `min(batchLimit, slots left in this pass, n)`. That number is the one reserved against the worker's slots |
+| `true`, or anything else (`undefined`, a string, a negative, fractional or non-finite number) | The queue is admitted with no cap, as if there were no check |
+
+A check that throws or returns a promise admits the queue with no cap (a rejected
+promise is caught). The check runs on every pass for every listed queue, so it must
+be synchronous and cheap, for example a read of state the embedder refreshes on its
+own timer.
 
 An embedder that counts what it admits can also pass `receivedFromQueue(qname, qrl, count)`.
 The consumer calls it once for each receive, with the number of messages that receive
