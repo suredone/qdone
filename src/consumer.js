@@ -83,6 +83,44 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
   return response.Messages || []
 }
 
+/**
+ * Asks the embedder's admitQueue(qname, qrl) how many messages this queue may be asked for in this pass. false or 0
+ * declines it for this pass, with no icehouse back-off. A positive safe integer n caps the receive at n messages. Any
+ * other answer admits the queue with no cap, as does a check that throws or returns a promise (a rejected one is
+ * caught). The check runs for each eligible queue a pass reaches, so it must be synchronous and cheap.
+ * @returns {number} 0 to skip the queue, otherwise the most messages to ask it for (Infinity for no cap)
+ */
+export function queueAllowance (opt, qname, qrl) {
+  if (!opt.admitQueue) return Infinity
+  try {
+    const answer = opt.admitQueue(qname, qrl)
+    if (typeof answer?.then === 'function') {
+      answer.then(undefined, e => debug('admitQueue failed; admitting', qname, e))
+      return Infinity
+    }
+    if (answer === false || answer === 0) return 0
+    return Number.isSafeInteger(answer) && answer > 0 ? answer : Infinity
+  } catch (e) {
+    debug('admitQueue failed; admitting', qname, e)
+    return Infinity
+  }
+}
+
+/**
+ * Tells the embedder's receivedFromQueue(qname, qrl, count) how an admitted receive ended: the number of messages it
+ * handed to jobs, or 0 for an empty receive, a failed one, or one whose messages are left for another worker at
+ * shutdown. It is called once per receive, before those jobs start, and never fails the receive.
+ */
+export function notifyReceived (opt, qname, qrl, count) {
+  if (!opt.receivedFromQueue) return
+  try {
+    const answer = opt.receivedFromQueue(qname, qrl, count)
+    if (typeof answer?.then === 'function') answer.then(undefined, e => debug('receivedFromQueue failed', qname, e))
+  } catch (e) {
+    debug('receivedFromQueue failed', qname, e)
+  }
+}
+
 //
 // Consumer
 //
@@ -178,10 +216,18 @@ export async function processMessages (queues, callback, options) {
     listeningQrls.add(qrl)
     const receiveController = new AbortController()
     receiveControllers.add(receiveController)
+    let notified = false
+    const notify = count => {
+      if (notified) return
+      notified = true
+      notifyReceived(opt, qname, qrl, count)
+    }
     try {
       const messages = await getMessages(qrl, opt, maxMessages, receiveController.signal)
       receiveControllers.delete(receiveController)
-      if (!shutdownRequested || opt.drainPendingReceives) {
+      const runsMessages = !shutdownRequested || opt.drainPendingReceives
+      notify(runsMessages ? messages.length : 0)
+      if (runsMessages) {
         if (messages.length) {
           activeQrls.set(qrl, (activeQrls.get(qrl) || 0) + 1)
           const execution = jobExecutor.executeJobs(messages, callback, qname, qrl)
@@ -219,6 +265,7 @@ export async function processMessages (queues, callback, options) {
         }))
       }
     } finally {
+      notify(0)
       // Always release the accounting, whatever happened above.
       receiveControllers.delete(receiveController)
       releaseReceiveReservation()
@@ -277,7 +324,11 @@ export async function processMessages (queues, callback, options) {
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
       if (jobsLeft <= 0) break
       if (listeningQrls.has(qrl)) continue
-      const maxMessages = Math.min(opt.batchLimit, jobsLeft)
+      // A declined queue gets no receive, so its messages are untouched and its slots go to the next queue.
+      const allowance = queueAllowance(opt, qname, qrl)
+      if (allowance === 0) continue
+      // The capped size is the one reserved against the worker's slots and charged to this pass.
+      const maxMessages = Math.min(opt.batchLimit, jobsLeft, allowance)
       scheduleListen(qname, qrl, maxMessages)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
