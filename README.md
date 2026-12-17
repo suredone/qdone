@@ -289,18 +289,24 @@ says how many messages the queue may be asked for:
 
 | Answer | Effect |
 |---|---|
-| `false` or `0` | No receive in this pass. The queue's messages keep their receive count and visibility, and the slots go to the next queue. The queue keeps its place and is asked again on the next pass, about 300 ms later, without icehouse back-off |
-| A whole number `n` of 1 or more | The receive asks for at most `n` messages: `min(batchLimit, slots left in this pass, n)`. That number is the one reserved against the worker's slots |
+| `false` or `0` | No receive in this pass. The queue's messages keep their receive count and visibility, and the slots go to the next queue. Declining adds no icehouse back-off |
+| A positive safe integer `n` | The receive asks for at most `n` messages: `min(batchLimit, slots left in this pass, n)`. That number is the one reserved against the worker's slots, so the rest of the pass goes to other queues |
 | `true`, or anything else (`undefined`, a string, a negative, fractional or non-finite number) | The queue is admitted with no cap, as if there were no check |
 
 A check that throws or returns a promise admits the queue with no cap (a rejected
-promise is caught). The check runs on every pass for every listed queue, so it must
-be synchronous and cheap, for example a read of state the embedder refreshes on its
-own timer.
+promise is caught). An embedder that returns a computed number, such as a budget
+minus what is running, must return 0 itself when nothing is left: a negative number
+admits with no cap. On each pass (about every 300 ms) the consumer checks each
+eligible queue it reaches while receive capacity remains: a queue with a receive
+outstanding, one in the icehouse, or one reached after the pass's capacity is spent is
+not asked, and queue order is shuffled every pass. The check must be synchronous and
+cheap, for example a read of state the embedder refreshes on its own timer.
 
 An embedder that counts what it admits can also pass `receivedFromQueue(qname, qrl, count)`.
 The consumer calls it once for each receive, with the number of messages that receive
-handed to jobs, before those jobs start. The count is 0 for an empty receive, a failed
+passed to the job executor, before those jobs start. The count does not guarantee
+that every message registers or reaches its callback: a batch the executor rejects (for
+example a duplicate message id) is still counted. The count is 0 for an empty receive, a failed
 one, and one whose messages are left for another worker because shutdown began. A
 hook that throws or rejects does not affect the receive.
 

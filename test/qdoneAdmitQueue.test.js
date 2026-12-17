@@ -224,9 +224,22 @@ describe('qdone queue admission check', () => {
     expect(receivesFor('next.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([3])
   })
 
-  it('never asks for more than the batch limit or the slots left, whatever number the check returns', async () => {
+  it('charges the pass only the capped size, so every capped queue is asked in the same pass', async () => {
+    const queues = ['a.fifo', 'b.fifo', 'c.fifo', 'd.fifo']
+    await start(4, queues, { batchLimit: 4, admitQueue: () => 1 })
+    for (const name of queues) {
+      expect([name, receivesFor(name).map(receive => receive.input.MaxNumberOfMessages)]).toEqual([name, [1]])
+    }
+  })
+
+  it('never asks for more than the slots left, whatever number the check returns', async () => {
     await start(4, ['large.fifo'], { batchLimit: 10, admitQueue: () => 25 })
     expect(receivesFor('large.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([4])
+  })
+
+  it('never asks for more than the batch limit, whatever number the check returns', async () => {
+    await start(30, ['large.fifo'], { batchLimit: 10, admitQueue: () => 25 })
+    expect(receivesFor('large.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([10])
   })
 
   it('reports a capped receive with the messages it handed to jobs', async () => {
@@ -240,6 +253,19 @@ describe('qdone queue admission check', () => {
     await deliver(0, [message('first', 'a'), message('second', 'b')])
     expect(reported).toEqual([['admission-test_capped.fifo', 2]])
     expect(started).toEqual(['first', 'second'])
+  })
+
+  it('reports the messages a capped receive returned, not the size it asked for', async () => {
+    const reported = []
+    await start(10, ['capped.fifo'], {
+      batchLimit: 10,
+      admitQueue: () => 3,
+      receivedFromQueue: (qname, qrl, count) => reported.push(count)
+    })
+    expect(receivesFor('capped.fifo').map(receive => receive.input.MaxNumberOfMessages)).toEqual([3])
+    await deliver(0, [message('only')])
+    expect(reported).toEqual([1])
+    expect(started).toEqual(['only'])
   })
 
   it('admits with no cap when the check returns true or anything that is not false, 0 or a whole number', async () => {

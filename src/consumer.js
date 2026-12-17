@@ -85,10 +85,9 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
 
 /**
  * Asks the embedder's admitQueue(qname, qrl) how many messages this queue may be asked for in this pass. false or 0
- * declines it: the queue keeps its place and is asked again on the next pass, with no icehouse back-off. A whole number
- * n of 1 or more caps the receive at n messages. Any other answer admits the queue with no cap, as does a check that
- * throws or returns a promise (a rejected one is caught). The check runs on every pass, so it must be synchronous and
- * cheap.
+ * declines it for this pass, with no icehouse back-off. A positive safe integer n caps the receive at n messages. Any
+ * other answer admits the queue with no cap, as does a check that throws or returns a promise (a rejected one is
+ * caught). The check runs for each eligible queue a pass reaches, so it must be synchronous and cheap.
  * @returns {number} 0 to skip the queue, otherwise the most messages to ask it for (Infinity for no cap)
  */
 export function queueAllowance (opt, qname, qrl) {
