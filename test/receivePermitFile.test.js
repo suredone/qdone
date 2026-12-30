@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util'
 import { jest } from '@jest/globals'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -93,7 +94,7 @@ describe('local worker permits', () => {
       ? { paused: true, jobsSucceeded: 1, jobsFailed: 1 }
       : { jobsSucceeded: 0, jobsFailed: 0 })
     expect(round).toBe(2)
-    expect(logs.mock.calls.flat().join(' ')).toContain('2 jobs: 1 succeeded 1 failed')
+    expect(stripVTControlCharacters(logs.mock.calls.flat().join(' '))).toContain('2 jobs: 1 succeeded 1 failed')
   })
 
   it('keeps CLI drain waiting for admission and completes a subprocess after shutdown', async () => {
