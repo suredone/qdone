@@ -163,6 +163,7 @@ export function getOptionsWithDefaults (options) {
     ),
     maxConcurrentJobs: options.maxConcurrentJobs || process.env.QDONE_MAX_CONCURRENT_JOBS || defaults.maxConcurrentJobs,
     maxMemoryPercent: options.maxMemoryPercent || process.env.QDONE_MAX_MEMORY_PERCENT || defaults.maxMemoryPercent,
+    strictFifo: options.strictFifo,
 
     // Idle Queues
     idleFor: options.idleFor || options['idle-for'] || process.env.QDONE_IDLE_FOR || defaults.idleFor,
@@ -207,6 +208,10 @@ export function getOptionsWithDefaults (options) {
   opt.maxConcurrentJobs = validateInteger(opt, 'maxConcurrentJobs')
   opt.maxMemoryPercent = validateInteger(opt, 'maxMemoryPercent')
   opt.idleFor = validateInteger(opt, 'idleFor')
+
+  if (opt.strictFifo !== undefined && typeof opt.strictFifo !== 'function') {
+    throw new Error('strictFifo requires an application claim function.')
+  }
 
   validateQueueName(opt, 'region')
   validateQueueName(opt, 'prefix')
