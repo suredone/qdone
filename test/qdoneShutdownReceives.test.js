@@ -183,6 +183,34 @@ describe('qdone pending receives during shutdown', () => {
     expect(deleted).toEqual([])
   })
 
+  it('drains exactly once if the shutdown check requests shutdown again', async () => {
+    const { JobExecutor } = await import('../src/scheduler/jobExecutor.js')
+    const stop = jest.spyOn(JobExecutor.prototype, 'shutdown')
+    let nested
+    let checks = 0
+    await start(false, undefined, scoped(() => {
+      if (++checks === 1) nested = consumer.requestShutdown()
+      return true
+    }))
+    const shutdown = consumer.requestShutdown()
+    receive.resolve({ Messages: [] })
+    await jest.advanceTimersByTimeAsync(1500)
+    await Promise.all([shutdown, nested])
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(checks).toBe(2)
+  })
+
+  it.each([true, false])('counts shutdown closing a pending transport once (drain %p)', async drain => {
+    const { IntakeClosed } = await import('../src/receiveIntake.js')
+    await start(drain)
+    const shutdown = consumer.requestShutdown()
+    receive.reject(new IntakeClosed('stopped during transport setup'))
+    await jest.advanceTimersByTimeAsync(1500)
+    await shutdown
+    expect(consumer.getShutdownStatus().cancelledReceives).toBe(1)
+    expect(callback).not.toHaveBeenCalled()
+  })
+
   it('boots closed, resumes, then drains a late receive even if authority expired', async () => {
     let allowed = false
     await start(false, () => allowed)

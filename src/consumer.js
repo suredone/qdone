@@ -42,7 +42,13 @@ export async function requestShutdown () {
   debug('requestShutdown')
   shutdownRequested = true
   shutdownPhase = 'draining'
-  shutdownPromise = (async () => {
+  // Publish the shared promise before a synchronous policy or abort handler can reenter.
+  let adopt
+  shutdownPromise = new Promise(resolve => { adopt = resolve })
+  adopt(drain())
+  return shutdownPromise
+
+  async function drain () {
     const failures = []
     for (const callback of shutdownCallbacks) {
       debug('callback', callback)
@@ -67,9 +73,7 @@ export async function requestShutdown () {
       throw new AggregateError(failures, 'qdone shutdown failed')
     }
     shutdownPhase = 'complete'
-  })()
-
-  return shutdownPromise
+  }
 }
 
 export async function getMessages (qrl, opt, maxMessages, abortSignal) {
@@ -212,7 +216,10 @@ export async function processMessages (queues, callback, options) {
         if (!currentWake || currentWake === wakeAtStart) queueManager.updateIcehouse(qrl, true)
       }
     } catch (e) {
-      if (e instanceof IntakeClosed) return
+      if (e instanceof IntakeClosed) {
+        if (shutdownRequested && !receiveController.signal.aborted) policy.cancelled++
+        return
+      }
       // Retain the original receive/execute-error backoff even with an empty-receive cap.
       // Back off through the icehouse and swallow it. listen() is called
       // fire-and-forget, so rethrowing surfaces as an unhandled rejection (which
