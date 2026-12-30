@@ -249,12 +249,12 @@ export async function processQueueSet (qname, qrl, opt, batch = { vetoed: 0, par
     { name: normalizeDLQName(qname, normalize), url: normalizeDLQName(qrl, urlOptions) }
   ]
   const apiCalls = { SQS: 0, CloudWatch: 0 }
-  // A sibling cannot also be a parent in another parallel set.
-  if (opt.delete && (
-    opt.failSuffix.endsWith(opt.dlqSuffix) || opt.dlqSuffix.endsWith(opt.failSuffix) ||
+  // Removing the suffix must leave a real parent inside the requested prefix.
+  const invalidParent = !qname || qname === fifoSuffix || !qname.startsWith(opt.prefix)
+  const overlap = opt.failSuffix.endsWith(opt.dlqSuffix) || opt.dlqSuffix.endsWith(opt.failSuffix) ||
     stripSuffixes(qname, opt) !== qname || members.slice(1).some(m => batch.parents?.has(m.name))
-  )) {
-    batch.vetoed++
+  if (invalidParent || (opt.delete && overlap)) {
+    if (opt.delete) batch.vetoed++
     return { queue: qname, idle: false, apiCalls }
   }
   for (const member of members) {

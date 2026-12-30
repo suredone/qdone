@@ -5,7 +5,7 @@ import Redis from 'ioredis-mock'
 import { getCacheClient, resetCache } from '../src/cache.js'
 import { setCloudWatchClient } from '../src/cloudWatch.js'
 import { setSQSClient } from '../src/sqs.js'
-import { qrlCacheClear } from '../src/qrlCache.js'
+import { qrlCacheClear, qrlCacheSet } from '../src/qrlCache.js'
 import { idleQueues as cli } from '../src/cli.js'
 import { idleQueues, attributeNames } from '../src/idleQueues.js'
 
@@ -195,6 +195,24 @@ test('explicit non-success response metadata vetoes a zero-count recheck', async
   const { deletes } = transport({ status: n => n === 6 ? 503 : 200 })
   const [result] = await idleQueues(['*'], options)
   expect(result.idle).toBe(false)
+  expect(deletes).toEqual([])
+  expect(stderr).toHaveBeenCalledWith(expect.stringContaining('1 vetoed'))
+})
+
+test.each([
+  ['app_', 'app_failed'],
+  ['app_', 'app_dead.fifo'],
+  ['', '_failed'],
+  ['', '_dead.fifo']
+])('a suffix cannot remove the prefix or the whole name (%s, %s)', async (prefix, name) => {
+  const { reads, metrics, deletes } = transport()
+  qrlCacheSet(name, base + name)
+  for (const remove of [true, false]) {
+    const [result] = await idleQueues([name.slice(prefix.length)], { prefix, delete: remove })
+    expect(result.idle).toBe(false)
+  }
+  expect(reads).toEqual([])
+  expect(metrics).toEqual([])
   expect(deletes).toEqual([])
   expect(stderr).toHaveBeenCalledWith(expect.stringContaining('1 vetoed'))
 })
