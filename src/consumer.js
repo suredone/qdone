@@ -57,7 +57,8 @@ export async function requestShutdown () {
 
   async function drain () {
     // Start each drain now so a slow registration cannot postpone another one's cancellation.
-    const results = await Promise.allSettled(shutdownCallbacks.map(callback => callback()))
+    const start = performance.now()
+    const results = await Promise.allSettled(shutdownCallbacks.map(callback => callback(start)))
     const failures = results.filter(result => result.status === 'rejected').map(result => result.reason)
 
     // Cache and SQS are last: callbacks drain every accepted listener/job and
@@ -137,7 +138,7 @@ export async function processMessages (queues, callback, options) {
     ...jobExecutor.shutdownStatus()
   }))
 
-  shutdownCallbacks.push(async () => {
+  shutdownCallbacks.push(async start => {
     clearTimeout(delayTimeout)
     resolveDelay?.()
     systemMonitor.shutdown()
@@ -145,7 +146,7 @@ export async function processMessages (queues, callback, options) {
     // Stop discovery and new receives. An opted-in worker drains requests already
     // sent to SQS because aborting locally cannot undo an accepted delivery.
     const queueShutdown = queueManager.shutdown()
-    const timer = policy.stop(receiveControllers)
+    const timer = policy.stop(receiveControllers, start)
 
     const queueResult = await Promise.allSettled([queueShutdown])
     const listenerResults = await Promise.allSettled([...listenPromises])

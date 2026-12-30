@@ -299,6 +299,28 @@ describe('qdone pending receives during shutdown', () => {
     expect(consumer.getShutdownStatus().phase).toBe('failed')
   })
 
+  it('uses one shutdown deadline even if an earlier policy takes time', async () => {
+    let now = 0
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
+    await start(false, undefined, scoped(() => {
+      now += 501
+      return true
+    }))
+    const second = consumer.processMessages(['other.fifo'], callback, {
+      prefix: 'shutdown-test_', fifo: true, maxConcurrentJobs: 1, disableLog: true,
+      pendingReceiveDrain: { ...scoped(), queues: new Set(['shutdown-test_other.fifo']) }
+    })
+    await jest.advanceTimersByTimeAsync(350)
+    const shutdown = consumer.requestShutdown()
+    receive.resolve({ Messages: [message('late')] })
+    callbackGate.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    await Promise.all([shutdown, second])
+    expect(callback).not.toHaveBeenCalled()
+    expect(consumer.getShutdownStatus().cancelledReceives).toBe(2)
+    expect(deleted).toEqual([])
+  })
+
   it('boots closed, resumes, then drains a late receive even if authority expired', async () => {
     let allowed = false
     await start(false, () => allowed)
