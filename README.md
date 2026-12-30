@@ -341,11 +341,12 @@ continue in the existing order within their received batch; a new receipt for a
 skipped message is independently admissible. SQS retention/redrive and application
 reconciliation still govern recovery, without a durable cross-receipt effect-order
 or exactly-once guarantee. This fence does not establish a confirmed lease when
-no error is returned. The legacy `worker` implementation is unchanged.
+no error is returned. This callback fence applies only to the concurrent consumer.
 
 ### Committed FIFO predecessors
 
-For dedicated concurrent `processMessages()` FIFO consumers, pass an async
+For dedicated concurrent `processMessages()` FIFO consumers, set `fifo: true`
+so explicit queue names keep the `.fifo` suffix. Also pass an async
 `strictFifo({ queueName, messageId, messageGroupId, payload })` function. This
 is an application contract. The application must atomically check the current
 worker generation and committed predecessors, and reserve the operation before

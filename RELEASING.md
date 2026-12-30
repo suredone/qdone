@@ -23,26 +23,27 @@
    pnpm run prep-for-publish
    ```
 
-   This must use `npm` internally for the shrinkwrap step (the script will remind you).
+   Use npm for the shrinkwrap step. Check both version fields and the packed files
+   with `npm pack --dry-run`. If dependencies changed, refresh the existing
+   shrinkwrap with `npm install --package-lock-only --ignore-scripts` in a clean
+   directory containing just the manifest and shrinkwrap. Keep pnpm links out of it.
 
-4. **Commit** the version bump and updated `npm-shrinkwrap.json`:
+4. **Review** the version, changelog and shrinkwrap in a PR. Install the packed
+   tarball with npm and pnpm in clean locations. Test the CLI, ESM and
+   `qdone/commonjs`. Verify the required checks before merging.
 
-   ```
-   git add package.json npm-shrinkwrap.json
-   git commit -m "v2.2.0"
-   ```
-
-5. **Tag and push:**
-
-   ```
-   git tag v2.2.0
-   git push && git push --tags
-   ```
+5. **Release** the exact reviewed merge. Create only its version tag (for
+   example `v2.4.0`) and the corresponding GitHub release. Rebuild from that
+   clean revision, check the tarball against the tested artifact and verify
+   the publishing account with `npm whoami`.
 
 6. **Publish to npm** (requires OTP):
 
    - Stable release: `npm publish --tag latest`
    - Pre-release: `npm publish --tag next`
+
+   Verify the registry version, dist-tag, source commit and tarball integrity
+   before changing consumer pins.
 
 ## Updating SureDone Consumers
 
@@ -52,6 +53,10 @@ After publishing, update these files in [suredone/suredone](https://github.com/s
 - `deploy/image/provision.sh` — the `QDONE_VERSION` fallback default (only applies when `versions.sh` is absent)
 - `ui/server/package.json` — qdone dependency
 - `data-models/reports/package.json` — qdone dependency
+
+Update the installed-version guard and README in `ui/server/scripts/qdone-qualification/`.
+Remove a superseded QDone patch and its root `pnpm.patchedDependencies` entry
+only after verifying that the installed package covers its behavior.
 
 Then regenerate the lockfile:
 
@@ -76,7 +81,7 @@ Create a single PR for all changes.
 
 ## CommonJS Build
 
-The `commonjs/` directory is built by `pnpm run build` (called by `prep-for-publish`). All SureDone Node.js consumers import from `qdone/commonjs` — this subpath must always be included in published packages. The `files` array in `package.json` controls what's published.
+The `commonjs/` directory is built by `pnpm run build` (called by `prep-for-publish`). SureDone uses `qdone/commonjs` as well as the ESM CLI — this subpath must always be included in published packages. The `files` array in `package.json` controls what's published.
 
 ## npm Access
 
