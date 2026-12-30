@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks'
 import { setExtra } from '@sentry/node'
 import { v1 as uuidV1 } from 'uuid'
 import chalk from 'chalk'
@@ -25,6 +26,8 @@ import {
   addDedupParamsToMessage,
   claimDedup,
   confirmDedup,
+  hasMessageId,
+  pendingDedupTTL,
   messageDedupId,
   releasePendingDedup
 } from './dedup.js'
@@ -238,6 +241,15 @@ async function sendPrepared (queue, params, opt, Command, custody) {
   let cmd = new Command(params)
   const backoff = new ExponentialBackoff(opt.sendRetries)
   const send = async attemptNumber => {
+    if (attemptNumber > 1 && opt.externalDedup) {
+      // Include the Redis round trip and the slowest sibling in the remaining lifetime check.
+      const start = performance.now()
+      const checks = await Promise.allSettled((params.Entries ?? [params]).map(message => pendingDedupTTL(message, opt)))
+      const elapsed = Math.ceil(performance.now() - start)
+      if (checks.some(check => check.status !== 'fulfilled' || !Number.isSafeInteger(check.value) || check.value <= elapsed)) {
+        throw new Error('Could not verify pending deduplication ownership')
+      }
+    }
     if (Command === SendMessageCommand) cmd.input.attemptNumber = attemptNumber
     custody.started = true
     try {
@@ -253,13 +265,10 @@ async function sendPrepared (queue, params, opt, Command, custody) {
       params.QueueUrl = await getOrCreateQueue(queue, opt)
       cmd = new Command(params)
     }
-    return retryableExceptions.some(Exception => error instanceof Exception)
+    if (custody.uncertain || (opt.externalDedup && opt.dedupProtocol !== 'owner-v1')) return false
+    return definitiveRequestError(error)
   }
   return backoff.run(send, shouldRetry)
-}
-
-function hasMessageId (value) {
-  return typeof value === 'string' && value.trim().length > 0
 }
 
 function knownAcceptance (outcome) {
@@ -288,8 +297,11 @@ export class EnqueueAcceptanceError extends Error {
     const suffix = failure ? ` during ${failure.phase} (${failure.code})` : ''
     super('One or more message failures or unknown enqueue outcomes' + suffix)
     this.name = 'EnqueueAcceptanceError'
-    this.outcomes = outcomes
-    this.results = results
+    // These arrays can include body-derived deduplication IDs. Keep direct access out of diagnostics.
+    Object.defineProperties(this, {
+      outcomes: { value: outcomes },
+      results: { value: results }
+    })
     this.numFlushed = results.length
     this.protocolFailure = protocolFailure
     if (failure) this.failure = failure
@@ -375,8 +387,8 @@ function correlate (messages, data) {
         continue
       }
       const wellFormed = success
-        ? hasMessageId(row.MessageId)
-        : typeof row.Code === 'string' && row.Code.length > 0 && typeof row.SenderFault === 'boolean'
+        ? hasMessageId(row.MessageId) && row.Code === undefined && row.SenderFault === undefined
+        : row.MessageId === undefined && typeof row.Code === 'string' && /^\S+$/.test(row.Code) && typeof row.SenderFault === 'boolean'
       if (!wellFormed || rows.has(row.Id)) {
         rows.set(row.Id, null)
         invalid = true
@@ -444,14 +456,23 @@ async function prepareBatch (batch, opt, ledger) {
     complete(ledger, message, admission)
     return false
   }), ledger, 'entry-prepare')
-  return batch.filter((message, index) => ready[index])
+  const blockedGroups = new Set()
+  return batch.filter((message, index) => {
+    if (ledger.failed && opt.fifo && opt.externalDedup && opt.dedupProtocol === 'legacy') {
+      // A legacy claim cannot be rolled back, but it must not pass an unresolved predecessor.
+      if (ledger.outcomes.get(message.Id).status === 'unknown') blockedGroups.add(message.MessageGroupId)
+      if (blockedGroups.has(message.MessageGroupId)) return false
+    }
+    return ready[index]
+  })
 }
 
 async function flushBatch (qrl, queue, batch, opt, ledger) {
   const messages = await prepareBatch(batch, opt, ledger)
   if (!messages.length) return
-  if (ledger.failed) {
-    // This command has not started. Release only owned claims and leave its inputs unattempted.
+  // Numeric reservations have no owner to release. Finish an already claimed legacy batch even
+  // when a peer fails, otherwise its untouched keys suppress retries until expiry.
+  if (ledger.failed && !(opt.externalDedup && opt.dedupProtocol === 'legacy')) {
     await Promise.allSettled(messages.map(message => releasePendingDedup(message, opt)))
     return
   }

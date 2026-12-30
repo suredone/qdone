@@ -19,6 +19,7 @@ const load = async name => {
 }
 const { enqueue, enqueueBatch, EnqueueAcceptanceError } = await load('index.js')
 const { formatMessage } = await load('src/enqueue.js')
+const { ExponentialBackoff } = await load('src/exponentialBackoff.js')
 const { setSQSClient } = await load('src/sqs.js')
 const { getOptionsWithDefaults } = await load('src/defaults.js')
 const { resetCache } = await load('src/cache.js')
@@ -322,7 +323,7 @@ try {
       assert.equal(sendCalls.length, count)
     })
 
-    await test('queue recreation retains FIFO identity and earlier uncertainty', async () => {
+    await test('queue recreation cannot resend an uncertain FIFO request', async () => {
       const opt = opts('recreation', { sendRetries: 2, fifo: true })
       let lookups = 0
       getQueue = async ({ QueueName }) => ({ QueueUrl: 'https://sqs.example.invalid/' + ++lookups + '/' + QueueName })
@@ -336,10 +337,32 @@ try {
       }
       await assert.rejects(enqueueBatch(jobs('reroute'), opt), err => (assertTyped(err).outcomes[0].status === 'unknown'))
       assert.equal(lookups, 2)
-      assert.equal(sendCalls.length, 2)
-      assert.notEqual(sendCalls[0].QueueUrl, sendCalls[1].QueueUrl)
-      assert.deepEqual(sendCalls[0].Entries, sendCalls[1].Entries)
+      assert.equal(sendCalls.length, 1)
       assert.ok(await redis.pttl(key('reroute', opt)) > 0)
+    })
+
+    await test('a replaced pending owner cannot resend after backoff', async () => {
+      const opt = opts('owner-retry', { sendRetries: 2, fifo: true })
+      const previous = ExponentialBackoff.prototype.delay
+      ExponentialBackoff.prototype.delay = async () => {
+        await redis.pexpire(key('renewed', opt), 1)
+        await delay(10)
+        await enqueueBatch(jobs('renewed'), opt)
+      }
+      try {
+        sendBatch = async ({ Entries }) => {
+          if (sendCalls.length === 1) {
+            throw new QueueDoesNotExist({ message: 'missing', $metadata: { attempts: 1, httpStatusCode: 400 } })
+          }
+          return batch(Entries)
+        }
+        await assert.rejects(enqueueBatch(jobs('renewed'), opt), err => assertTyped(err).outcomes[0].status === 'rejected')
+        assert.equal(sendCalls.length, 2)
+        const token = sendCalls[1].Entries[0].MessageAttributes.QdoneDeduplicationOwner.StringValue
+        assert.equal(await redis.get(key('renewed', opt)), 'owner-v1:' + token + ':0:accepted:ack-0')
+      } finally {
+        ExponentialBackoff.prototype.delay = previous
+      }
     })
 
     await test('later chunks reuse the newly recreated queue URL', async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'crypto'
 import { v1 as uuidV1 } from 'uuid'
 import { getCacheClient } from './cache.js'
-import { claimOwner, confirmOwner, releaseOwner } from './dedupOwnership.js'
+import { claimOwner, confirmOwner, releaseOwner, remainingOwnerTTL } from './dedupOwnership.js'
 import Debug from 'debug'
 const debug = Debug('qdone:dedup')
 
@@ -144,6 +144,10 @@ function messageOwner (message) {
     : 'invalid'
 }
 
+export function hasMessageId (value) {
+  return typeof value === 'string' && value !== 'duplicate' && /^\S+$/.test(value)
+}
+
 export async function claimDedup (message, opt) {
   const cacheKey = getCacheKey(messageDedupId(message), opt)
   const { reply, token } = await claimOwner(getCacheClient(opt), cacheKey, opt)
@@ -156,7 +160,7 @@ export async function claimDedup (message, opt) {
       return { status }
     case 'legacyDeduplicated':
     case 'deduplicated':
-      if (status === 'deduplicated' && (typeof value !== 'string' || !value.trim())) {
+      if (status === 'deduplicated' && !hasMessageId(value)) {
         return { status: 'unknown', reason: 'cache-response' }
       }
       if (opt.dedupStats) {
@@ -185,6 +189,12 @@ export async function dedupShouldEnqueue (message, opt) {
 export async function dedupShouldEnqueueMulti (messages, opt) {
   const admitted = await Promise.all(messages.map(message => dedupShouldEnqueue(message, opt)))
   return messages.filter((message, index) => admitted[index])
+}
+
+export async function pendingDedupTTL (message, opt) {
+  const owner = messageOwner(message)
+  if (!owner || owner === 'invalid') return 0
+  return remainingOwnerTTL(getCacheClient(opt), getCacheKey(messageDedupId(message), opt), owner)
 }
 
 export async function confirmDedup (message, messageId, opt) {

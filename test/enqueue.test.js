@@ -588,7 +588,7 @@ describe('sendMessage', () => {
     setSQSClient(sqsMock)
     sqsMock
       .on(SendMessageCommand, { QueueUrl: qrl })
-      .rejectsOnce(new RequestThrottled())
+      .rejectsOnce(new RequestThrottled({ $metadata: { attempts: 1, httpStatusCode: 400 } }))
       // .rejectsOnce(new KmsThrottled())
       // .rejectsOnce(new QueueDoesNotExist())
       .resolvesOnce({ MD5OfMessageBody: md5, MessageId: messageId, Id: '1' })

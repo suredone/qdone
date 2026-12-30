@@ -48,6 +48,12 @@ end
 return {'deduplicated', messageId, count, ttl}
 `
 
+const remaining = parse + `
+local current, _, state = ownerRecord(redis.call('GET', KEYS[1]))
+if current ~= ARGV[1] or state ~= 'pending' then return 0 end
+return redis.call('PTTL', KEYS[1])
+`
+
 const confirm = parse + `
 local key, token, messageId = KEYS[1], ARGV[1], ARGV[2]
 local current, count, state, previousId = ownerRecord(redis.call('GET', key))
@@ -79,6 +85,10 @@ export async function claimOwner (client, key, opt) {
   const token = protocol === 'owner-v1' ? randomBytes(16).toString('hex') : ''
   const reply = await client.eval(claim, 1, key, protocol, token, opt.dedupPeriod, opt.dedupStats ? '1' : '0')
   return { reply, token }
+}
+
+export function remainingOwnerTTL (client, key, token) {
+  return client.eval(remaining, 1, key, token)
 }
 
 export function confirmOwner (client, key, token, messageId) {
