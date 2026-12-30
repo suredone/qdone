@@ -119,8 +119,9 @@ export class QueueManager {
     const filteredPairs = pairs
       // first failed
       .filter(({ qname, qrl }) => {
-        const baseName = qname.endsWith('.fifo') ? qname.slice(0, -5) : qname
-        const isFailQueue = baseName.endsWith(this.opt.failSuffix)
+        // A wildcard can discover FIFO queues even when FIFO-only mode is off.
+        const { failSuffix, fifo } = this.opt
+        const isFailQueue = qname.endsWith(failSuffix + '.fifo') || (!fifo && qname.endsWith(failSuffix))
         return this.opt.includeFailed ? true : !isFailQueue
       })
       // next fifo
@@ -130,8 +131,8 @@ export class QueueManager {
       })
       // next dead
       .filter(({ qname, qrl }) => {
-        const baseName = qname.endsWith('.fifo') ? qname.slice(0, -5) : qname
-        const isDead = baseName.endsWith(this.opt.dlqSuffix)
+        const isFifo = qname.endsWith('.fifo')
+        const isDead = isFifo ? qname.endsWith('_dead.fifo') : qname.endsWith('_dead')
         return this.opt.includeDead ? true : !isDead
       })
       // then icehouse
