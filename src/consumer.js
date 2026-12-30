@@ -24,12 +24,19 @@ const stopping = () => shutdownRequested
 const shutdownCallbacks = []
 let shutdownPromise
 let shutdownPhase = 'running'
-let shutdownStatusProvider = () => ({ phase: shutdownPhase })
+const shutdownStatusProviders = []
 // Before processMessages() starts there is nothing to terminate; the shape matches the executor's result.
 let forceTerminateActiveJobsProvider = async () => ({ attemptedJobs: 0, failedSignals: [], jobs: [] })
 
 export function getShutdownStatus () {
-  return shutdownStatusProvider()
+  const status = { phase: shutdownPhase }
+  for (const snapshot of shutdownStatusProviders) {
+    for (const [name, value] of Object.entries(snapshot())) {
+      const current = status[name] ?? 0
+      status[name] = name === 'longestRunningMs' ? Math.max(current, value) : current + value
+    }
+  }
+  return status
 }
 
 export function forceTerminateActiveJobs () {
@@ -49,15 +56,10 @@ export async function requestShutdown () {
   return shutdownPromise
 
   async function drain () {
-    const failures = []
-    for (const callback of shutdownCallbacks) {
-      debug('callback', callback)
-      try {
-        await callback()
-      } catch (error) {
-        failures.push(error)
-      }
-    }
+    // Start each drain now so a slow registration cannot postpone another one's cancellation.
+    const start = performance.now()
+    const results = await Promise.allSettled(shutdownCallbacks.map(callback => callback(start)))
+    const failures = results.filter(result => result.status === 'rejected').map(result => result.reason)
 
     // Cache and SQS are last: callbacks drain every accepted listener/job and
     // perform the final message delete/dedup pass before either client closes.
@@ -129,15 +131,14 @@ export async function processMessages (queues, callback, options) {
 
   const listenPromises = new Set()
   const receiveControllers = new Map()
-  shutdownStatusProvider = () => ({
-    phase: shutdownPhase,
+  shutdownStatusProviders.push(() => ({
     listeners: listenPromises.size,
     receives: receiveControllers.size,
     cancelledReceives: policy.cancelled,
     ...jobExecutor.shutdownStatus()
-  })
+  }))
 
-  shutdownCallbacks.push(async () => {
+  shutdownCallbacks.push(async start => {
     clearTimeout(delayTimeout)
     resolveDelay?.()
     systemMonitor.shutdown()
@@ -145,7 +146,7 @@ export async function processMessages (queues, callback, options) {
     // Stop discovery and new receives. An opted-in worker drains requests already
     // sent to SQS because aborting locally cannot undo an accepted delivery.
     const queueShutdown = queueManager.shutdown()
-    const timer = policy.stop(receiveControllers)
+    const timer = policy.stop(receiveControllers, start)
 
     const queueResult = await Promise.allSettled([queueShutdown])
     const listenerResults = await Promise.allSettled([...listenPromises])

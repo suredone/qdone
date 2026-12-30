@@ -43,7 +43,7 @@ export class ReceivePolicy {
       decide(this.drain.allowed) === true && performance.now() < this.deadline
   }
 
-  stop (polls) {
+  stop (polls, start) {
     if (this.drainAll || !polls.size) return
     let timer
     const cancel = controller => {
@@ -52,10 +52,10 @@ export class ReceivePolicy {
       controller.abort()
     }
     if (this.drain) {
-      this.deadline = performance.now() + this.drain.timeoutMs
+      this.deadline = start + this.drain.timeoutMs
       timer = setTimeout(() => {
         for (const controller of polls.keys()) cancel(controller)
-      }, this.drain.timeoutMs)
+      }, Math.max(0, this.deadline - performance.now()))
     }
     for (const [controller, qname] of polls) {
       if (!this.canDrain(qname)) cancel(controller)
