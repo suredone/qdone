@@ -307,7 +307,10 @@ describe('qdone pending receives during shutdown', () => {
       return true
     }))
     const second = consumer.processMessages(['other.fifo'], callback, {
-      prefix: 'shutdown-test_', fifo: true, maxConcurrentJobs: 1, disableLog: true,
+      prefix: 'shutdown-test_',
+      fifo: true,
+      maxConcurrentJobs: 1,
+      disableLog: true,
       pendingReceiveDrain: { ...scoped(), queues: new Set(['shutdown-test_other.fifo']) }
     })
     await jest.advanceTimersByTimeAsync(350)
