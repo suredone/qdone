@@ -13,6 +13,7 @@ import { JobExecutor } from './scheduler/jobExecutor.js'
 import { getOptionsWithDefaults } from './defaults.js'
 import { getSQSClient, shutdownSQSClient } from './sqs.js'
 import { IntakeClosed, mayReceive, receiveCommand } from './receiveIntake.js'
+import { ReceivePolicy } from './receivePolicy.js'
 import { shutdownCache } from './cache.js'
 
 const debug = Debug('qdone:consumer')
@@ -41,7 +42,13 @@ export async function requestShutdown () {
   debug('requestShutdown')
   shutdownRequested = true
   shutdownPhase = 'draining'
-  shutdownPromise = (async () => {
+  // Publish the shared promise before a synchronous policy or abort handler can reenter.
+  let adopt
+  shutdownPromise = new Promise(resolve => { adopt = resolve })
+  adopt(drain())
+  return shutdownPromise
+
+  async function drain () {
     const failures = []
     for (const callback of shutdownCallbacks) {
       debug('callback', callback)
@@ -66,9 +73,7 @@ export async function requestShutdown () {
       throw new AggregateError(failures, 'qdone shutdown failed')
     }
     shutdownPhase = 'complete'
-  })()
-
-  return shutdownPromise
+  }
 }
 
 export async function getMessages (qrl, opt, maxMessages, abortSignal) {
@@ -96,6 +101,7 @@ export async function processMessages (queues, callback, options) {
 
   debug({ options })
   const opt = getOptionsWithDefaults(options)
+  const policy = new ReceivePolicy(opt, options ?? {})
   debug('processMessages', { queues, callback, options, opt, argv: process.argv })
 
   let lastLatency = 10
@@ -122,11 +128,12 @@ export async function processMessages (queues, callback, options) {
   })
 
   const listenPromises = new Set()
-  const receiveControllers = new Set()
+  const receiveControllers = new Map()
   shutdownStatusProvider = () => ({
     phase: shutdownPhase,
     listeners: listenPromises.size,
     receives: receiveControllers.size,
+    cancelledReceives: policy.cancelled,
     ...jobExecutor.shutdownStatus()
   })
 
@@ -138,12 +145,11 @@ export async function processMessages (queues, callback, options) {
     // Stop discovery and new receives. An opted-in worker drains requests already
     // sent to SQS because aborting locally cannot undo an accepted delivery.
     const queueShutdown = queueManager.shutdown()
-    if (!opt.drainPendingReceives) {
-      for (const controller of receiveControllers) controller.abort()
-    }
+    const timer = policy.stop(receiveControllers)
 
     const queueResult = await Promise.allSettled([queueShutdown])
     const listenerResults = await Promise.allSettled([...listenPromises])
+    clearTimeout(timer)
     const listenerFailures = listenerResults.filter(result => result.status === 'rejected')
     for (const failure of listenerFailures) debug('listen failed during shutdown', failure.reason)
 
@@ -162,7 +168,7 @@ export async function processMessages (queues, callback, options) {
   const activeQrls = new Map()
   const listeningQrls = new Set()
   let maxReturnCount = 0
-  const listen = async (qname, qrl, maxMessages) => {
+  const listen = async (qname, qrl, maxMessages, receiveOptions) => {
     if (opt.verbose) {
       console.error(chalk.blue('Listening on: '), qname)
     }
@@ -180,32 +186,40 @@ export async function processMessages (queues, callback, options) {
     const wakeAtStart = queueManager.wakeIds.get(qrl)
     listeningQrls.add(qrl)
     const receiveController = new AbortController()
-    receiveControllers.add(receiveController)
+    receiveControllers.set(receiveController, qname)
     try {
-      const messages = await getMessages(qrl, opt, maxMessages, receiveController.signal)
+      const { signal } = receiveController
+      const messages = await policy.wait(getMessages(qrl, receiveOptions, maxMessages, signal), signal)
       receiveControllers.delete(receiveController)
-      if (!shutdownRequested || opt.drainPendingReceives) {
-        if (messages.length) {
-          activeQrls.set(qrl, (activeQrls.get(qrl) || 0) + 1)
-          const execution = jobExecutor.executeJobs(messages, callback, qname, qrl)
-          // Registered waiting/running jobs now own the received capacity.
-          releaseReceiveReservation()
-          try {
-            await execution
-          } finally {
-            const count = activeQrls.get(qrl) - 1
-            if (count) activeQrls.set(qrl, count)
-            else activeQrls.delete(qrl)
-          }
-          queueManager.updateIcehouse(qrl, false)
-        } else {
-          // A send may have woken the queue while this poll was already returning empty.
-          const currentWake = queueManager.wakeIds.get(qrl)
-          if (!currentWake || currentWake === wakeAtStart) queueManager.updateIcehouse(qrl, true)
+      if (signal.aborted) return
+      if (shutdownRequested && !policy.canDrain(qname)) {
+        policy.cancelled++
+        return
+      }
+
+      if (messages.length) {
+        activeQrls.set(qrl, (activeQrls.get(qrl) || 0) + 1)
+        const execution = jobExecutor.executeJobs(messages, callback, qname, qrl)
+        // Registered waiting/running jobs now own the received capacity.
+        releaseReceiveReservation()
+        try {
+          await execution
+        } finally {
+          const count = activeQrls.get(qrl) - 1
+          if (count) activeQrls.set(qrl, count)
+          else activeQrls.delete(qrl)
         }
+        queueManager.updateIcehouse(qrl, false)
+      } else {
+        // A send may have woken the queue while this poll was already returning empty.
+        const currentWake = queueManager.wakeIds.get(qrl)
+        if (!currentWake || currentWake === wakeAtStart) queueManager.updateIcehouse(qrl, true)
       }
     } catch (e) {
-      if (e instanceof IntakeClosed) return
+      if (e instanceof IntakeClosed) {
+        if (shutdownRequested && !receiveController.signal.aborted) policy.cancelled++
+        return
+      }
       // Retain the original receive/execute-error backoff even with an empty-receive cap.
       // Back off through the icehouse and swallow it. listen() is called
       // fire-and-forget, so rethrowing surfaces as an unhandled rejection (which
@@ -230,8 +244,8 @@ export async function processMessages (queues, callback, options) {
     }
   }
 
-  const scheduleListen = (qname, qrl, maxMessages) => {
-    const listenPromise = listen(qname, qrl, maxMessages)
+  const scheduleListen = (qname, qrl, maxMessages, receiveOptions) => {
+    const listenPromise = listen(qname, qrl, maxMessages, receiveOptions)
     listenPromises.add(listenPromise)
     listenPromise.finally(() => listenPromises.delete(listenPromise)).catch(e => {
       debug('unexpected listen rejection', e)
@@ -271,7 +285,9 @@ export async function processMessages (queues, callback, options) {
     const loadFactor = 1 - Math.min(1, Math.max(0, loadPerCore / 3))
 
     const overallFactor = Math.min(latencyFactor, freememFactor, loadFactor)
-    const targetJobs = Math.round(allowedJobs * overallFactor)
+    // A fully idle worker can otherwise round positive capacity away indefinitely.
+    const idleSlot = activeJobs === 0 && maxReturnCount === 0 && allowedJobs > 0 && overallFactor > 0 ? 1 : 0
+    const targetJobs = Math.max(idleSlot, Math.round(allowedJobs * overallFactor))
     let jobsLeft = targetJobs
 
     if (opt.verbose) {
@@ -282,8 +298,10 @@ export async function processMessages (queues, callback, options) {
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
       if (jobsLeft <= 0 || !mayReceive(opt, stopping)) break
       if (listeningQrls.has(qrl)) continue
-      const maxMessages = Math.min(opt.batchLimit, jobsLeft)
-      scheduleListen(qname, qrl, maxMessages)
+      const selected = policy.select(opt, qname)
+      if (!selected || shutdownRequested) continue
+      const maxMessages = Math.min(selected.limit, jobsLeft)
+      scheduleListen(qname, qrl, maxMessages, selected.options)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
     }
