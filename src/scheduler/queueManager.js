@@ -119,8 +119,8 @@ export class QueueManager {
     const filteredPairs = pairs
       // first failed
       .filter(({ qname, qrl }) => {
-        const suf = this.opt.failSuffix + (this.opt.fifo ? '.fifo' : '')
-        const isFailQueue = qname.slice(-suf.length) === suf
+        const baseName = qname.endsWith('.fifo') ? qname.slice(0, -5) : qname
+        const isFailQueue = baseName.endsWith(this.opt.failSuffix)
         return this.opt.includeFailed ? true : !isFailQueue
       })
       // next fifo
@@ -130,8 +130,8 @@ export class QueueManager {
       })
       // next dead
       .filter(({ qname, qrl }) => {
-        const isFifo = qname.endsWith('.fifo')
-        const isDead = isFifo ? qname.endsWith('_dead.fifo') : qname.endsWith('_dead')
+        const baseName = qname.endsWith('.fifo') ? qname.slice(0, -5) : qname
+        const isDead = baseName.endsWith(this.opt.dlqSuffix)
         return this.opt.includeDead ? true : !isDead
       })
       // then icehouse
