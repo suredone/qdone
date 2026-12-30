@@ -29,10 +29,64 @@ export function requestShutdown () {
   shutdownRequested = true
 }
 
+function maintainReceipt (job, qname, qrl, opt, requestedAt) {
+  const { MessageId: messageId, ReceiptHandle: receiptHandle } = job
+  const controller = new AbortController()
+  const started = performance.now()
+  let timeout = 30
+  let lost = false
+  let timer = setTimeout(renew, timeout * 500)
+
+  function retire (code) {
+    if (lost) return
+    lost = true
+    if (!opt.disableLog) {
+      console.log(JSON.stringify({ event: 'SERIAL_RECEIPT_LOST', timestamp: new Date(), queue: qname, messageId, code }))
+    }
+  }
+
+  function ownsReceipt () {
+    if (job.MessageId !== messageId || job.ReceiptHandle !== receiptHandle) retire('Superseded')
+    return !lost
+  }
+
+  function stop () {
+    clearTimeout(timer)
+    controller.abort()
+  }
+
+  async function renew () {
+    if (controller.signal.aborted || !ownsReceipt()) return
+    const now = performance.now()
+    // Budget from before the receive, leaving transit time at the broker ceiling.
+    const brokerSeconds = 12 * 60 * 60 - (now - requestedAt) / 1000 - 5
+    const commandSeconds = opt.killAfter - (now - started) / 1000
+    const remaining = Math.floor(Math.min(brokerSeconds, commandSeconds))
+    timeout = Math.min(timeout * 2, remaining)
+    if (!(timeout > 0)) return
+
+    try {
+      await getSQSClient().send(new ChangeMessageVisibilityCommand({
+        QueueUrl: qrl,
+        ReceiptHandle: receiptHandle,
+        VisibilityTimeout: timeout
+      }), { abortSignal: controller.signal })
+      if (controller.signal.aborted || !ownsReceipt()) return
+      if (timeout < remaining) timer = setTimeout(renew, timeout * 500)
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (err?.name === 'ReceiptHandleIsInvalid' || err?.name === 'MessageNotInflight') retire(err.name)
+      else if (opt.verbose) console.error(chalk.red('  failed to extend job'))
+    }
+  }
+
+  return { stop, ownsReceipt, receiptHandle }
+}
+
 //
 // Actually run the subprocess job
 //
-export async function executeJob (job, qname, qrl, opt) {
+export async function executeJob (job, qname, qrl, opt, requestedAt = performance.now()) {
   debug('executeJob', job)
   const cmd = 'nice ' + job.Body
   if (opt.archive) {
@@ -45,50 +99,8 @@ export async function executeJob (job, qname, qrl, opt) {
   }
   if (opt.verbose) console.error(chalk.blue('  Executing job command:'), cmd)
 
-  const jobStart = new Date()
-  let visibilityTimeout = 30 // this should be the queue timeout
-  let timeoutExtender
-
-  async function extendTimeout () {
-    debug('extendTimeout')
-    const maxJobRun = 12 * 60 * 60
-    const jobRunTime = ((new Date()) - jobStart) / 1000
-    // Double every time, up to max
-    visibilityTimeout = Math.min(visibilityTimeout * 2, maxJobRun - jobRunTime, opt.killAfter - jobRunTime)
-    if (opt.verbose) {
-      console.error(
-        chalk.blue('  Ran for ') + jobRunTime +
-        chalk.blue(' seconds, requesting another ') + visibilityTimeout +
-        chalk.blue(' seconds')
-      )
-    }
-
-    try {
-      const result = await getSQSClient().send(new ChangeMessageVisibilityCommand({
-        QueueUrl: qrl,
-        ReceiptHandle: job.ReceiptHandle,
-        VisibilityTimeout: visibilityTimeout
-      }))
-      debug('ChangeMessageVisibility.then returned', result)
-      if (
-        jobRunTime + visibilityTimeout >= maxJobRun ||
-        jobRunTime + visibilityTimeout >= opt.killAfter
-      ) {
-        if (opt.verbose) console.error(chalk.yellow('  warning: this is our last time extension'))
-      } else {
-        // Extend when we get 50% of the way to timeout
-        timeoutExtender = setTimeout(extendTimeout, visibilityTimeout * 1000 * 0.5)
-      }
-    } catch (err) {
-      debug('changeMessageVisibility.catch returned', err)
-      // Rejection means we're ouuta time, whatever, let the job die
-      if (opt.verbose) console.error(chalk.red('  failed to extend job: ') + err)
-    }
-  }
-
-  // Extend when we get 50% of the way to timeout
-  timeoutExtender = setTimeout(extendTimeout, visibilityTimeout * 1000 * 0.5)
-  debug('timeout', visibilityTimeout * 1000 * 0.5)
+  const receipt = maintainReceipt(job, qname, qrl, opt, requestedAt)
+  const success = { noJobs: 0, jobsSucceeded: 1, jobsFailed: 0 }
 
   // NOTE: Due to #25 we cannot rely on child_process.exec's timeout option because
   // it does not seem to work for child processes of the shell, so we'll create our
@@ -120,6 +132,7 @@ export async function executeJob (job, qname, qrl, opt) {
     // Success path for job execution
     const { stdout, stderr } = await new Promise(function (resolve, reject) {
       child = exec(cmd, { env }, function (err, stdout, stderr) {
+        receipt.stop()
         if (err) {
           err.stdout = stdout
           err.stderr = stderr
@@ -129,7 +142,6 @@ export async function executeJob (job, qname, qrl, opt) {
     })
 
     debug('exec.then', Date.now())
-    clearTimeout(timeoutExtender)
     clearTimeout(treeKiller)
     clearTimeout(sigKillTimeout)
     if (opt.verbose) {
@@ -138,9 +150,10 @@ export async function executeJob (job, qname, qrl, opt) {
       if (stderr) console.error(chalk.blue('  stderr: ') + stderr)
       console.error(chalk.blue('  cleaning up (removing job) ...'))
     }
+    if (!receipt.ownsReceipt()) return { ...success, unsettledReceipts: 1 }
     await getSQSClient().send(new DeleteMessageCommand({
       QueueUrl: qrl,
-      ReceiptHandle: job.ReceiptHandle
+      ReceiptHandle: receipt.receiptHandle
     }))
 
     if (opt.verbose) {
@@ -148,14 +161,14 @@ export async function executeJob (job, qname, qrl, opt) {
       console.error()
     }
 
-    // Let dedup system know we processed it
+    // The caller may have replaced the delivery while its delete was in flight.
+    if (!receipt.ownsReceipt()) return { ...success, unsettledReceipts: 1 }
     await dedupSuccessfullyProcessed(job, opt)
-
-    return { noJobs: 0, jobsSucceeded: 1, jobsFailed: 0 }
+    return success
   } catch (err) {
     // Fail path for job execution
     debug('exec.catch')
-    clearTimeout(timeoutExtender)
+    receipt.stop()
     clearTimeout(treeKiller)
     clearTimeout(sigKillTimeout)
     if (opt.verbose) {
@@ -180,7 +193,8 @@ export async function executeJob (job, qname, qrl, opt) {
         errorMessage: err.toString().split('\n').slice(1).join('\n').trim() || undefined
       }))
     }
-    return { noJobs: 0, jobsSucceeded: 0, jobsFailed: 1 }
+    const failure = { noJobs: 0, jobsSucceeded: 0, jobsFailed: 1 }
+    return receipt.ownsReceipt() ? failure : { ...failure, unsettledReceipts: 1 }
   }
 }
 
@@ -198,6 +212,7 @@ export async function pollForJobs (qname, qrl, opt) {
     VisibilityTimeout: 30,
     WaitTimeSeconds: opt.waitTime
   }
+  const requestedAt = performance.now()
   let response
   try {
     response = await getSQSClient().send(receiveCommand(params, opt, stopping))
@@ -212,7 +227,7 @@ export async function pollForJobs (qname, qrl, opt) {
   if (response.Messages?.length) {
     const job = response.Messages[0]
     if (opt.verbose) console.error(chalk.blue('  Found job ' + job.MessageId))
-    return executeJob(job, qname, qrl, opt)
+    return executeJob(job, qname, qrl, opt, requestedAt)
   } else {
     return { noJobs: 1, jobsSucceeded: 0, jobsFailed: 0 }
   }
@@ -246,6 +261,7 @@ export async function listen (queues, options) {
         stats.noJobs += noJobs
         stats.jobsFailed += jobsFailed
         stats.jobsSucceeded += jobsSucceeded
+        if (result.unsettledReceipts) stats.unsettledReceipts = (stats.unsettledReceipts || 0) + result.unsettledReceipts
       } catch (e) {
         if (e instanceof QueueDoesNotExist) {
           if (opt.verbose) {
