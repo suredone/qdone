@@ -31,6 +31,7 @@ describe('qdone pending receives during shutdown', () => {
   let aborted
   let deleted
   let callbackGate
+  let failureExpected
 
   beforeEach(async () => {
     jest.resetModules()
@@ -47,6 +48,7 @@ describe('qdone pending receives during shutdown', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {})
     consumer = (await import('../src/consumer.js'))
     receive = deferred()
+    failureExpected = false
     callbackGate = deferred()
     callback = jest.fn(async () => { await callbackGate.promise })
     aborted = false
@@ -93,10 +95,11 @@ describe('qdone pending receives during shutdown', () => {
 
   afterEach(async () => {
     const shutdown = consumer.requestShutdown()
+    const done = failureExpected ? expect(shutdown).rejects.toThrow('qdone shutdown failed') : Promise.all([worker, shutdown])
     receive.resolve({ Messages: [] })
     callbackGate.resolve()
     await jest.advanceTimersByTimeAsync(1500)
-    await Promise.all([worker, shutdown])
+    await done
     jest.useRealTimers()
     jest.restoreAllMocks()
   })
@@ -209,6 +212,91 @@ describe('qdone pending receives during shutdown', () => {
     await shutdown
     expect(consumer.getShutdownStatus().cancelledReceives).toBe(1)
     expect(callback).not.toHaveBeenCalled()
+  })
+
+  it('reports a busy first registration and cancels a later one without waiting for it', async () => {
+    expect(consumer.getShutdownStatus()).toEqual({ phase: 'running' })
+    await start(true)
+    const second = consumer.processMessages(['other.fifo'], callback, {
+      prefix: 'shutdown-test_', fifo: true, maxConcurrentJobs: 1, disableLog: true
+    })
+    await jest.advanceTimersByTimeAsync(350)
+    const before = consumer.getShutdownStatus()
+    const shutdown = consumer.requestShutdown()
+    const cancelledAtStop = aborted
+    receive.resolve({ Messages: [message('accepted')] })
+    await jest.advanceTimersByTimeAsync(50)
+    const during = consumer.getShutdownStatus()
+    const closed = sqs.destroy.mock.calls.length
+    callbackGate.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    await Promise.all([shutdown, second])
+    expect(before).toMatchObject({ receives: 2, listeners: 2 })
+    expect(cancelledAtStop).toBe(true)
+    expect(during).toMatchObject({ phase: 'draining', cancelledReceives: 1, activeJobs: 1, listeners: 1 })
+    expect(closed).toBe(0)
+    expect(deleted).toEqual(['accepted'])
+    expect(sqs.destroy).toHaveBeenCalledTimes(1)
+    expect(consumer.getShutdownStatus()).toMatchObject({ phase: 'complete', activeJobs: 0, confirmedDeletes: 1 })
+  })
+
+  it('sums separate jobs but takes the maximum running age and awaits both settlements', async () => {
+    const original = sqs.send.getMockImplementation()
+    const other = deferred()
+    sqs.send.mockImplementation((command, options) => {
+      if (command.constructor.name === 'ReceiveMessageCommand' && command.input.QueueUrl.endsWith('other.fifo')) return other.promise
+      return original(command, options)
+    })
+    await start(true)
+    const second = consumer.processMessages(['other.fifo'], callback, {
+      prefix: 'shutdown-test_', fifo: true, maxConcurrentJobs: 1, disableLog: true, drainPendingReceives: true
+    })
+    await jest.advanceTimersByTimeAsync(350)
+    const shutdown = consumer.requestShutdown()
+    receive.resolve({ Messages: [message('early')] })
+    await jest.advanceTimersByTimeAsync(200)
+    other.resolve({ Messages: [message('late')] })
+    await jest.advanceTimersByTimeAsync(300)
+    const status = consumer.getShutdownStatus()
+    callbackGate.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    await Promise.all([shutdown, second])
+    expect(status).toMatchObject({ activeJobs: 2, runningJobs: 2, longestRunningMs: 500 })
+    expect(deleted.sort()).toEqual(['early', 'late'])
+    expect(consumer.getShutdownStatus()).toMatchObject({ confirmedDeletes: 2, pendingDeletes: 0 })
+  })
+
+  it('waits for all registrations even when one shutdown fails', async () => {
+    const { JobExecutor } = await import('../src/scheduler/jobExecutor.js')
+    const stop = JobExecutor.prototype.shutdown
+    const late = deferred()
+    const failure = new Error('synthetic cleanup failure')
+    failureExpected = true
+    const spy = jest.spyOn(JobExecutor.prototype, 'shutdown').mockImplementationOnce(async function () {
+      await stop.call(this)
+      await late.promise
+    }).mockImplementationOnce(async function () {
+      await stop.call(this)
+      throw failure
+    })
+    await start(false)
+    const second = consumer.processMessages(['other.fifo'], callback, { prefix: 'shutdown-test_', fifo: true, disableLog: true })
+    await jest.advanceTimersByTimeAsync(350)
+    const shutdown = consumer.requestShutdown()
+    const results = Promise.allSettled([shutdown, consumer.requestShutdown(), worker, second])
+    receive.resolve({ Messages: [] })
+    await jest.advanceTimersByTimeAsync(1500)
+    const calls = spy.mock.calls.length
+    expect(sqs.destroy).not.toHaveBeenCalled()
+    late.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    for (const result of await results) {
+      expect(result.status).toBe('rejected')
+      expect(result.reason.errors).toEqual([failure])
+    }
+    expect(calls).toBe(2)
+    expect(sqs.destroy).toHaveBeenCalledTimes(1)
+    expect(consumer.getShutdownStatus().phase).toBe('failed')
   })
 
   it('boots closed, resumes, then drains a late receive even if authority expired', async () => {
