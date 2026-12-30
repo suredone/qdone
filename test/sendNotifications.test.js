@@ -1,6 +1,7 @@
 /* eslint-env jest */
 import { jest } from '@jest/globals'
 import { channel } from 'node:diagnostics_channel'
+import { resetCache } from '../src/cache.js'
 import Redis from 'ioredis-mock'
 import { enqueue, enqueueBatch, sendMessageBatch } from '../src/enqueue.js'
 import { getOptionsWithDefaults } from '../src/defaults.js'
@@ -153,6 +154,60 @@ test('ambiguous request IDs or invalid delays cannot be attributed to an accepte
   }))
   send.mockResolvedValue({ Successful: ['0', '1', '2', '3'].map(row) })
   await sendMessageBatch(url, 'work', entries, getOptionsWithDefaults(opt))
+  expect(immediate).toEqual([])
+  expect(delayed).toEqual([])
+})
+
+test.each([2, 10])('a %i-entry dedup failure drains sibling cache writes and keeps the first error', async size => {
+  await resetCache()
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const original = new Error('first cache error')
+  let claims = 0
+  let expirations = 0
+  class Cache {
+    async incr () {
+      if (++claims === 1) throw original
+      if (claims <= size) await pending
+      return 1
+    }
+
+    async expireat () { expirations++ }
+    async quit () {}
+  }
+  try {
+    send.mockImplementation(async () => {
+      await tick()
+      throw new Error('later transport error')
+    })
+    const pairs = Array.from({ length: size }, (_, i) => ({ queue: 'work', command: 'test-' + i }))
+    if (size < 10) pairs.push(pair('other'))
+    const options = { ...opt, externalDedup: true, cacheUri: 'redis://fixture', Redis: Cache, waitForSiblings: true }
+    let failure
+    const operation = enqueueBatch(pairs, options).catch(error => { failure = error })
+    await tick()
+    await tick()
+    expect(failure).toBeUndefined()
+    release()
+    await operation
+    expect(failure).toBe(original)
+    expect(expirations).toBe(pairs.length - 1)
+    expect(send).toHaveBeenCalledTimes(size === 10 ? 0 : 1)
+  } finally {
+    release()
+    await resetCache()
+  }
+})
+
+test('malformed URL or delay metadata must not escape as an event or fail an accepted call', async () => {
+  const result = { Successful: [row('0')] }
+  const entries = [{ Id: '0', MessageBody: 'private-job' }]
+  const options = getOptionsWithDefaults(opt)
+  send.mockResolvedValue(result)
+  await expect(sendMessageBatch({ unsafe: true }, 'work', entries, options)).resolves.toBe(result)
+  const input = { ...entries[0], get DelaySeconds () { throw new Error('bad delay') } }
+  Object.defineProperty(input, 'DelaySeconds', { enumerable: false })
+  await expect(sendMessageBatch(url, 'work', [input], options)).resolves.toBe(result)
   expect(immediate).toEqual([])
   expect(delayed).toEqual([])
 })

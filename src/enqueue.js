@@ -32,6 +32,7 @@ import { ExponentialBackoff } from './exponentialBackoff.js'
 import { redactCacheUri } from './sentry.js'
 
 const debug = Debug('qdone:enqueue')
+const pendingCacheWrites = Symbol('pendingCacheWrites')
 
 export function getDLQParams (queue, opt) {
   const dqname = normalizeDLQName(queue, opt)
@@ -288,7 +289,12 @@ export async function sendMessageBatch (qrl, queue, messages, opt) {
   // See which messages we even have to send
   if (opt.externalDedup) {
     const promises = params.Entries.map(async m => ({ m, shouldEnqueue: await dedupShouldEnqueue(m, opt) }))
-    const results = await Promise.all(promises)
+    const results = await Promise.all(promises).catch(error => {
+      // Let the first rejection reach the caller before a later failure can
+      // replace it, but retain its sibling writes until the outer drain.
+      opt[pendingCacheWrites]?.push(Promise.allSettled(promises))
+      throw error
+    })
     params.Entries = results.filter(({ shouldEnqueue }) => shouldEnqueue).map(({ m }) => m)
     if (!params.Entries.length) {
       const result = {
@@ -478,6 +484,7 @@ export async function enqueueBatch (pairs, options) {
   if (opt.sentryDsn) {
     setExtra({ qdoneOperation: 'enqueueBatch', args: { pairs, opt: redactCacheUri(opt) } })
   }
+  if (options?.waitForSiblings === true) opt[pendingCacheWrites] = []
   const createPromises = []
   const extraFlushPromises = []
   try {
@@ -526,8 +533,9 @@ export async function enqueueBatch (pairs, options) {
     return { numFlushed: totalFlushed, results: allResults }
   } catch (e) {
     // The worker can close shared clients as soon as its callback returns.
-    if (options?.waitForSiblings === true) {
+    if (opt[pendingCacheWrites]) {
       await Promise.allSettled([...createPromises, ...extraFlushPromises])
+      await Promise.all(opt[pendingCacheWrites])
     }
     console.log(e)
     throw e

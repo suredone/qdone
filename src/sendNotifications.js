@@ -24,24 +24,26 @@ function acceptedEntries (entries, result) {
 
 export function notifySend (request, result) {
   if (!accepted.hasSubscribers && !delayed.hasSubscribers) return
-  let entries
+  let queueUrl
+  let immediate = false
+  const delays = []
   try {
+    queueUrl = request.QueueUrl
+    if (typeof queueUrl !== 'string' || !queueUrl.trim()) return
     const status = result?.$metadata?.httpStatusCode
     if (status !== undefined && status !== 200) return
-    entries = request.Entries
+    const entries = request.Entries
       ? acceptedEntries(request.Entries, result)
       : confirmed(result) ? [request] : []
+    for (const { DelaySeconds: delay = 0 } of entries) {
+      if (delay === 0 || delay === '0') immediate = true
+      else if ((typeof delay === 'number' || (typeof delay === 'string' && /^\d+$/.test(delay))) &&
+        Number.isInteger(+delay) && +delay > 0 && +delay <= 900) delays.push(+delay)
+    }
   } catch {
     // Observing a malformed response cannot turn a sent message into a retry.
     return
   }
-  let immediate = false
-  const delays = []
-  for (const { DelaySeconds: delay = 0 } of entries) {
-    if (delay === 0 || delay === '0') immediate = true
-    else if ((typeof delay === 'number' || (typeof delay === 'string' && /^\d+$/.test(delay))) &&
-      Number.isInteger(+delay) && +delay > 0 && +delay <= 900) delays.push(+delay)
-  }
-  if (immediate) accepted.publish(request.QueueUrl)
-  if (delays.length) delayed.publish({ queueUrl: request.QueueUrl, delays })
+  if (immediate) accepted.publish(queueUrl)
+  if (delays.length) delayed.publish({ queueUrl, delays })
 }
