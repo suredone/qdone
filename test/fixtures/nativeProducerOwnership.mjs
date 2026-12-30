@@ -427,6 +427,29 @@ try {
       assert.equal(await redis.get(key('stalled', opt)), 'owner-v1:' + token + ':0:accepted:ack-0')
     })
 
+    await test('legacy FIFO cannot send a repeated input after a slow claim chain expires', async () => {
+      const opt = opts('legacy-expiry', { dedupProtocol: 'legacy', dedupPeriod: 1, fifo: true })
+      const pairs = jobs('first', 'next', 'last', 'first')
+      const evaluate = redis.eval.bind(redis)
+      redis.eval = async (...args) => {
+        const result = await evaluate(...args)
+        if (result[0] === 'claimed') await delay(360)
+        return result
+      }
+      try {
+        await assert.rejects(enqueueBatch(pairs, opt), err => assertTyped(err).numFlushed === 0)
+        assert.equal(sendCalls.length, 0)
+        assert.equal(await redis.exists(key('first', opt)), 0, 'never reacquire the expired first key')
+      } finally {
+        redis.eval = evaluate
+      }
+      await delay(1050)
+      const recovered = await enqueueBatch(pairs, { ...opt, dedupPeriod: 30 })
+      assert.equal(sendCalls.length, 1)
+      assert.deepEqual(sendCalls[0].Entries.map(entry => entry.Id), ['0', '1', '2'])
+      assert.equal(recovered.results[3].Deduplicated, 'legacy')
+    })
+
     await test('later chunks reuse the newly recreated queue URL', async () => {
       const opt = opts('later-chunk', { sendRetries: 2, fifo: true })
       let lookups = 0

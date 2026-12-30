@@ -252,3 +252,20 @@ test.each([0, 1])('legacy FIFO defers same-group followers after failed claim %s
   expect(submitted()).toEqual([first, failed === 1 ? ['1', '2'] : ['0', '1', '2']])
   expect(recovered.results[3].Deduplicated).toBe('legacy')
 })
+
+test('a delayed legacy claim cannot authorize a stale send or reserve a later follower', async () => {
+  const evaluate = redis.eval.bind(redis)
+  const claims = []
+  redis.eval = async (...args) => {
+    const result = await evaluate(...args)
+    if (result[0] === 'claimed') {
+      claims.push(args[2])
+      if (claims.length === 1) await new Promise(resolve => setTimeout(resolve, 1050))
+    }
+    return result
+  }
+  const error = await enqueueBatch(jobs(3), { ...opt, fifo: true, dedupProtocol: 'legacy', dedupPeriod: 1 }).catch(e => e)
+  expect(statuses(error)).toEqual(['rejected', 'rejected', 'notAttempted'])
+  expect(claims).toEqual([key(0)])
+  expect(send).not.toHaveBeenCalled()
+})

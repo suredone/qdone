@@ -236,6 +236,10 @@ function definitiveRequestError (error) {
     error.$metadata.httpStatusCode !== 408
 }
 
+function claimDeadline (opt) {
+  return opt.externalDedup ? performance.now() + opt.dedupPeriod * 1000 : Infinity
+}
+
 async function verifyRetryOwners (params, opt, custody) {
   // Include the Redis round trip and the slowest sibling in the remaining lifetime check.
   const start = performance.now()
@@ -263,7 +267,7 @@ async function sendPrepared (queue, params, opt, Command, custody) {
   const backoff = new ExponentialBackoff(opt.sendRetries)
   const canVerify = !opt.externalDedup || opt.dedupProtocol === 'owner-v1'
   // A stalled initial claim reply (or a slow sibling) can consume the entire reservation.
-  if (opt.externalDedup && canVerify && performance.now() - custody.claimStarted >= opt.dedupPeriod * 1000) {
+  if (opt.externalDedup && performance.now() >= custody.deadline) {
     throw new Error('Initial deduplication reservation deadline passed')
   }
   // Transport exceptions and individual rejections spend the same attempt budget.
@@ -368,7 +372,7 @@ async function claim (message, opt) {
 
 export async function sendMessage (qrl, queue, command, opt, messageOptions) {
   const params = { QueueUrl: qrl, ...formatMessage(command, null, opt, messageOptions) }
-  const claimStarted = performance.now()
+  const deadline = claimDeadline(opt)
   const admission = await claim(params, opt)
   const fail = ({ failure, ...outcome }, context = failure) =>
     new EnqueueAcceptanceError([{ Id: '0', ...outcome }], [], false, context)
@@ -378,7 +382,7 @@ export async function sendMessage (qrl, queue, command, opt, messageOptions) {
   if (admission.status === 'deduplicated') return { MessageId: admission.MessageId, Deduplicated: 'confirmed' }
   if (admission.status !== 'claimed') throw fail(admission)
 
-  const custody = { started: false, uncertain: false, claimStarted }
+  const custody = { started: false, uncertain: false, deadline }
   let data
   try {
     data = await sendPrepared(queue, params, opt, SendMessageCommand, custody)
@@ -470,15 +474,17 @@ async function awaitStarted (promises, ledger, phase) {
   return settled.map(result => result.value)
 }
 
-async function claimAfter (previous, message, opt) {
+async function claimAfter (previous, message, opt, deadline) {
   if (previous) {
     const prior = await previous
-    if (!prior || prior.status === 'unknown') return
+    if (!prior || prior.status === 'unknown' || prior.status === 'rejected') return
+    // Do not reacquire a repeated input if the first reservation could have expired.
+    if (performance.now() >= deadline) return { status: 'rejected', reason: 'not-sent' }
   }
   return claim(message, opt)
 }
 
-async function prepareBatch (batch, opt, ledger) {
+async function prepareBatch (batch, opt, ledger, deadline) {
   // Numeric reservations cannot be rolled back. Defer only same-group legacy FIFO followers.
   const tails = opt.fifo && opt.externalDedup && opt.dedupProtocol === 'legacy' ? new Map() : null
   const ready = await awaitStarted(batch.map(async message => {
@@ -491,7 +497,7 @@ async function prepareBatch (batch, opt, ledger) {
       }
       ledger.owners.set(dedupId, message.Id)
     }
-    const pending = claimAfter(tails?.get(message.MessageGroupId), message, opt)
+    const pending = claimAfter(tails?.get(message.MessageGroupId), message, opt, deadline)
     tails?.set(message.MessageGroupId, pending)
     const admission = await pending
     if (!admission) return false
@@ -503,8 +509,8 @@ async function prepareBatch (batch, opt, ledger) {
 }
 
 async function flushBatch (qrl, queue, batch, opt, ledger) {
-  const claimStarted = performance.now()
-  const messages = await prepareBatch(batch, opt, ledger)
+  const deadline = claimDeadline(opt)
+  const messages = await prepareBatch(batch, opt, ledger, deadline)
   if (!messages.length) return
   // Numeric reservations have no owner to release. Finish an already claimed legacy batch even
   // when a peer fails, otherwise its untouched keys suppress retries until expiry.
@@ -513,7 +519,7 @@ async function flushBatch (qrl, queue, batch, opt, ledger) {
     return
   }
 
-  const custody = { started: false, uncertain: false, claimStarted, ledger, excluded: new Set() }
+  const custody = { started: false, uncertain: false, deadline, ledger, excluded: new Set() }
   try {
     await sendMessageBatch(qrl, queue, messages, opt, custody)
   } catch (error) {
