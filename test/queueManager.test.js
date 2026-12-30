@@ -1,7 +1,10 @@
 /* eslint-env jest */
 
+import { ListQueuesCommand } from '@aws-sdk/client-sqs'
 import { QueueManager } from '../src/scheduler/queueManager.js'
-import { getOptionsWithDefaults } from '../src/defaults.js'
+import { defaults, getOptionsWithDefaults } from '../src/defaults.js'
+import { qrlCacheClear } from '../src/qrlCache.js'
+import { setSQSClient } from '../src/sqs.js'
 
 const qrl = 'https://sqs/sdqd_test'
 
@@ -39,4 +42,32 @@ describe('QueueManager.updateIcehouse', () => {
     qm.updateIcehouse(qrl, false)
     expect(qm.icehouse[qrl]).toBeUndefined()
   })
+})
+
+test.each([
+  [{}, ['x', 'x.fifo']],
+  [{ includeFailed: true }, ['x', 'x.fifo', 'x_failed', 'x_failed.fifo']],
+  [{ fifo: true }, ['x.fifo']],
+  [{ includeDead: true }, ['x', 'x.fifo', 'x_dead', 'x_dead.fifo']],
+  [{ failSuffix: 'ailed' }, ['x', 'x.fifo']],
+  [{ dlqSuffix: '_hold' }, ['x', 'x.fifo']],
+  [{ failSuffix: 'fifo' }, ['x', 'x_failed']]
+])('wildcard queue selection with %j', async (options, expected) => {
+  const names = ['x', 'x.fifo', 'x_failed', 'x_failed.fifo', 'x_dead', 'x_dead.fifo']
+  setSQSClient({
+    async send (command) {
+      expect(command).toBeInstanceOf(ListQueuesCommand)
+      expect(command.input.QueueNamePrefix).toBe('qdone_x')
+      return { QueueUrls: names.map(name => 'fixture:///qdone_' + name) }
+    }
+  })
+  const qm = new QueueManager({ ...defaults, ...options }, ['x*'])
+  try {
+    await qm.resolvePromise
+    expect(qm.getPairs().map(pair => pair.qname).sort()).toEqual(expected.map(name => 'qdone_' + name))
+  } finally {
+    setSQSClient()
+    qrlCacheClear()
+    await qm.shutdown()
+  }
 })

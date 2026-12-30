@@ -9,6 +9,7 @@ import {
   DeleteMessageBatchCommand
 } from '@aws-sdk/client-sqs'
 
+import { createHash } from 'node:crypto'
 import chalk from 'chalk'
 import Debug from 'debug'
 import treeKill from 'tree-kill'
@@ -35,6 +36,22 @@ const visibilityRetryDelayMs = 10000
  * @property {() => void} release
  */
 
+// A batch can return HTTP 200 and still omit, reject or contradict individual receipts.
+function deleteStatus (result, { Id: id, ReceiptHandle: handle }) {
+  if (typeof id !== 'string' || !id.trim() || typeof handle !== 'string' || !handle.trim()) return 'unknown'
+  const status = result?.$metadata?.httpStatusCode
+  if (status !== undefined && status !== 200) return 'unknown'
+  const { Successful: successes = [], Failed: failures = [] } = result || {}
+  if (!Array.isArray(successes) || !Array.isArray(failures)) return 'unknown'
+  const accepted = successes.filter(row => row?.Id === id)
+  const rejected = failures.filter(row => row?.Id === id)
+  if (accepted.length === 1 && !rejected.length &&
+    accepted[0].Code === undefined && accepted[0].SenderFault === undefined) return 'confirmed'
+  if (!accepted.length && rejected.length === 1 && typeof rejected[0].Code === 'string' &&
+    rejected[0].Code.trim() && (result.$metadata?.attempts ?? 1) === 1) return 'rejected'
+  return 'unknown'
+}
+
 export class JobExecutor {
   constructor (opt) {
     this.opt = opt
@@ -50,9 +67,16 @@ export class JobExecutor {
       jobsSucceeded: 0,
       jobsFailed: 0,
       jobsDeleted: 0,
+      pendingDeletes: 0,
+      rejectedDeletes: 0,
+      unknownDeletes: 0,
+      deleteHandoffFailures: 0,
       jobsKilled: 0,
       jobsSkipped: 0
     }
+    this.strictGroups = new Map()
+    this.reconciledEffects = 0
+    this.heldReceipts = 0
     this.executionPromises = new Set()
     this.killEscalationPromises = new Set()
     this.maintainPromises = new Set()
@@ -86,7 +110,10 @@ export class JobExecutor {
     const failures = [...executionResults, ...maintenanceResults]
       .filter(result => result.status === 'rejected')
       .map(result => result.reason)
-    if (this.stats.activeJobs !== 0 || this.jobs.length !== 0) {
+    if (this.stats.deleteHandoffFailures) {
+      failures.push(new Error('QDone delete handoff failed'))
+    }
+    if (this.stats.activeJobs !== 0 || this.jobs.length !== 0 || this.stats.pendingDeletes !== 0) {
       const invariantError = new Error(`jobExecutor shutdown invariant failed: ${JSON.stringify(this.shutdownStatus())}`)
       // A pass that failed before its cleanup leaves jobs tracked; report why alongside the invariant.
       if (failures.length) {
@@ -96,7 +123,7 @@ export class JobExecutor {
     }
 
     if (failures.length) {
-      throw new AggregateError(failures, 'One or more qdone batches failed during shutdown')
+      throw new AggregateError(failures, 'QDone batch or delete handoff failed during shutdown')
     }
   }
 
@@ -112,9 +139,16 @@ export class JobExecutor {
       waitingJobs: this.stats.waitingJobs,
       runningJobs: this.stats.runningJobs,
       trackedBatches: this.executionPromises.size,
+      heldReceipts: this.heldReceipts,
+      reconciledEffects: this.reconciledEffects,
       pendingKillEscalations: this.killEscalationPromises.size,
       maintenancePasses: this.maintainPromises.size,
       trackedJobs: this.jobs.length,
+      pendingDeletes: this.stats.pendingDeletes,
+      confirmedDeletes: this.stats.jobsDeleted,
+      rejectedDeletes: this.stats.rejectedDeletes,
+      unknownDeletes: this.stats.unknownDeletes,
+      deleteHandoffFailures: this.stats.deleteHandoffFailures,
       longestRunningMs
     }
   }
@@ -581,6 +615,7 @@ export class JobExecutor {
       if (job.status === 'complete') {
         const jobsToDelete = jobsToDeleteByQrl[job.qrl] || []
         job.status = 'deleting'
+        this.stats.pendingDeletes++
         jobsToDelete.push(job)
         jobsToDeleteByQrl[job.qrl] = jobsToDelete
       } else if (job.status === 'waiting' || job.status === 'running') {
@@ -734,88 +769,66 @@ export class JobExecutor {
 
   /** @param {Record<string, object[]>} jobsToDeleteByQrl @param {Date} start @returns {Promise<void>} */
   async deleteCompletedJobs (jobsToDeleteByQrl, start) {
-    // Delete in batches for each queue
-    for (const qrl in jobsToDeleteByQrl) {
-      const jobsToDelete = jobsToDeleteByQrl[qrl]
-      while (jobsToDelete.length) {
-        // Build list of messages to go in this batch
-        const entries = []
-        // Another pass's cleanup may untrack these jobs while this batch is in flight.
-        const batchJobs = {}
-        let messageId = 0
-        while (messageId++ < 10 && jobsToDelete.length) {
-          const job = jobsToDelete.shift()
-          batchJobs[job.message.MessageId] = job
-          const entry = {
-            Id: job.message.MessageId,
-            ReceiptHandle: job.message.ReceiptHandle,
-            VisibilityTimeout: job.visibilityTimeout
-          }
-          entries.push(entry)
-        }
-        debug({ entries })
-
-        // Delete batch
-        const input = { QueueUrl: qrl, Entries: entries }
-        debug({ DeleteMessageBatch: input })
+    const failures = []
+    for (const [qrl, jobs] of Object.entries(jobsToDeleteByQrl)) {
+      for (let i = 0; i < jobs.length; i += 10) {
+        // A concurrent pass can remove these jobs from the shared indexes.
+        const batch = jobs.slice(i, i + 10)
+        const entries = batch.map(({ message }) => ({ Id: message.MessageId, ReceiptHandle: message.ReceiptHandle }))
         let result
         try {
-          result = await getSQSMaintenanceClient().send(new DeleteMessageBatchCommand(input))
-        } catch (err) {
-          // Don't let one failed delete batch abort the run and leave jobs
-          // stranded in the 'deleting' state; they are cleaned up at the end of
-          // the pass and any redelivery is guarded by dedup.
-          debug('DeleteMessageBatch error', err)
-          if (this.opt.verbose) {
-            console.error(chalk.red('FAILED_TO_DELETE_BATCH'), { qrl, error: err?.message })
-          } else if (!this.opt.disableLog) {
-            console.log(JSON.stringify({
-              event: 'DELETE_MESSAGES_ERROR',
-              timestamp: start,
-              qrl,
-              count: entries.length,
-              errorName: err?.name,
-              errorMessage: err?.message
-            }))
-          }
-          continue
+          result = await getSQSMaintenanceClient().send(new DeleteMessageBatchCommand({ QueueUrl: qrl, Entries: entries }))
+          this.stats.sqsCalls++
+        } catch {
+          // Reply loss is not proof of rejection. Do not replay the effect or clear its reservation.
         }
-        this.stats.sqsCalls++
-        if (result.Failed?.length) {
-          console.error('FAILED_MESSAGES', result.Failed)
-          for (const failed of result.Failed) {
-            console.error('FAILED_TO_DELETE_JOB', { failedEntry: failed, job: batchJobs[failed.Id] })
-            // ensure that we clean this one up so it doesn't generate api calls
-            if (batchJobs[failed.Id]) batchJobs[failed.Id].status = 'failed'
-          }
-        }
-        if (result.Successful?.length) {
-          const count = result.Successful.length || 0
-          this.stats.jobsDeleted += count
-          if (this.opt.verbose) {
-            console.error(chalk.blue('Deleted'), count, chalk.blue('jobs'))
-          } else if (!this.opt.disableLog) {
-            console.log(JSON.stringify({ event: 'DELETE_MESSAGES', timestamp: start, count, qrl }))
-          }
+        const outcomes = entries.map(entry => deleteStatus(result, entry))
+        const confirmed = outcomes.filter(status => status === 'confirmed').length
+        const rejected = outcomes.filter(status => status === 'rejected').length
+        const unknown = entries.length - confirmed - rejected
+        this.stats.jobsDeleted += confirmed
+        this.stats.rejectedDeletes += rejected
+        this.stats.unknownDeletes += unknown
 
-          // Mark batch as processed for dedup
-          await Promise.all(
-            result.Successful.filter(e => batchJobs[e.Id]).map(
-              e => dedupSuccessfullyProcessed(batchJobs[e.Id].message, this.opt)
-            )
-          )
+        const cleanup = []
+        for (const [index, job] of batch.entries()) {
+          const status = outcomes[index]
+          if (this.opt.onDeleteResult) cleanup.push(this.reportDelete(job.qname, entries[index], status))
+          if (status === 'confirmed') cleanup.push(dedupSuccessfullyProcessed(job.message, this.opt))
         }
-        debug('DeleteMessageBatch returned', result)
-
-        // TODO Sentry
+        for (const task of await Promise.allSettled(cleanup)) {
+          if (task.status === 'rejected') failures.push(task.reason)
+        }
+        this.stats.pendingDeletes -= batch.length
+        if (result?.Failed?.length && !this.opt.disableLog) console.error('FAILED_TO_DELETE_JOB', { rejected, unknown })
+        if (this.opt.verbose) {
+          console.error('Delete results', { confirmed, rejected, unknown })
+        } else if (!this.opt.disableLog) {
+          if (confirmed) console.log(JSON.stringify({ event: 'DELETE_MESSAGES', timestamp: start, count: confirmed, qrl }))
+          if (rejected || unknown) {
+            console.log(JSON.stringify({ event: 'DELETE_MESSAGES_ERROR', timestamp: start, count: rejected + unknown, rejected, unknown, qrl }))
+          }
+        }
       }
+    }
+    if (failures.length === 1) throw failures[0]
+    if (failures.length) throw new AggregateError(failures, 'QDone delete cleanup failed')
+  }
+
+  async reportDelete (queueName, entry, status) {
+    try {
+      const delivery = createHash('sha256').update(entry.ReceiptHandle).digest('hex').slice(0, 32)
+      await this.opt.onDeleteResult({ queueName, messageId: entry.Id, delivery, status })
+    } catch {
+      // Drain other receipts even if the application's recorder is unavailable.
+      this.stats.deleteHandoffFailures++
     }
   }
 
   /** @returns {void} */
   cleanupFinishedJobs () {
     this.jobs = this.jobs.filter(job => {
-      if (job.status === 'deleting' || job.status === 'failed') {
+      if (job.status === 'deleting' || job.status === 'failed' || job.status === 'held') {
         debug('removed', job.message.MessageId)
         // Accounting
         if (this.jobsByMessageId[job.message.MessageId] === job) {
@@ -882,7 +895,61 @@ export class JobExecutor {
     return job
   }
 
-  async runJob (job) {
+  holdReceipt (job) {
+    if (job.status === 'abandoned') return
+    if (job.status === 'waiting') {
+      this.stats.activeJobs--
+      this.stats.waitingJobs--
+    }
+    job.status = 'held'
+    this.stats.jobsSkipped++
+    this.heldReceipts++
+  }
+
+  async claimStrictJob (job, messageGroupId) {
+    const { MessageId: messageId, ReceiptHandle: handle } = job.message
+    if (![messageId, handle, messageGroupId].every(value => typeof value === 'string' && value.trim())) return
+    try {
+      const decision = await this.opt.strictFifo({ queueName: job.qname, messageId, messageGroupId, payload: job.payload })
+      // Snapshot the authorization before visibility or callback awaits.
+      const status = decision?.status
+      if (status === 'completed') return { status }
+      if (status === 'ready') {
+        const commit = decision.commit
+        if (typeof commit === 'function') return { status, commit: result => Reflect.apply(commit, decision, [result]) }
+      }
+    } catch {
+      // An unreadable claim may already own the effect. Leave it to application recovery.
+    }
+  }
+
+  async runStrictGroup (groupId, jobs) {
+    // A receive can overlap another batch on this executor. Across lanes and processes
+    // only the application's durable predecessor check can establish eligibility.
+    const key = JSON.stringify([jobs[0].qrl, typeof groupId === 'string' ? groupId : null])
+    const previous = this.strictGroups.get(key)
+    const execution = Promise.resolve(previous).then(async predecessor => {
+      let eligible = !previous || predecessor === true
+      for (const job of jobs) {
+        const claim = eligible && job.status === 'waiting' && await this.claimStrictJob(job, groupId)
+        if (!claim || job.status !== 'waiting') {
+          this.holdReceipt(job)
+          eligible = false
+          continue
+        }
+        eligible = await this.runJob(job, claim)
+      }
+      return eligible
+    })
+    this.strictGroups.set(key, execution)
+    try {
+      await execution
+    } finally {
+      if (this.strictGroups.get(key) === execution) this.strictGroups.delete(key)
+    }
+  }
+
+  async runJob (job, claim) {
     if (job.status === 'abandoned') return
     try {
       if (this.opt.verbose) {
@@ -931,10 +998,30 @@ export class JobExecutor {
           await this.registerInlineExecution(job)
         }
       }
-      job.callbackEntered = true
-      const result = await job.callback(queue, job.payload, attributes)
-      if (job.killed) throw new Error('Job callback resolved after process termination was requested')
-      debug('executeJob callback finished', { payload: job.payload, result })
+      if (claim?.status === 'completed') {
+        this.reconciledEffects++
+      } else {
+        job.callbackEntered = true
+        const result = await job.callback(queue, job.payload, attributes)
+        if (job.killed) throw new Error('Job callback resolved after process termination was requested')
+        if (claim) {
+          // A finished child cannot own the PID while an inline commit is pending.
+          delete job.pid
+          delete job.executionMode
+          await this.registerInlineExecution(job)
+          let committed
+          try {
+            committed = await claim.commit(result)
+          } catch {
+            // The application must reconcile an unknown commit before the next attempt.
+          }
+          if (committed !== true || job.visibilityLost) {
+            this.holdReceipt(job)
+            return false
+          }
+        }
+        debug('executeJob callback finished', { payload: job.payload, result })
+      }
       if (this.opt.verbose) {
         console.error(chalk.green('SUCCESS'), job.payload)
       }
@@ -959,10 +1046,12 @@ export class JobExecutor {
         }))
       }
       this.stats.jobsSucceeded++
-    } catch (err) {
+      return true
+    } catch (error) {
       job.status = 'failed'
       this.stats.jobsFailed++
-      // Fail path for job execution
+      // An arbitrary application rejection must not interrupt group recovery.
+      const err = claim ? 'Strict FIFO execution failed' : error
       if (this.opt.verbose) {
         console.error(chalk.red('FAILED'), job.payload)
         console.error(chalk.blue('  error : ') + err)
@@ -1030,6 +1119,10 @@ export class JobExecutor {
       const groupId = job.message?.Attributes?.MessageGroupId
       if (!groups.has(groupId)) groups.set(groupId, [])
       groups.get(groupId).push(job)
+    }
+    if (this.opt.strictFifo) {
+      await Promise.all([...groups].map(([id, group]) => this.runStrictGroup(id, group)))
+      return
     }
     await Promise.all([...groups.values()].map(async group => {
       for (const job of group) await this.runJob(job)

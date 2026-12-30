@@ -133,6 +133,48 @@ describe('qdone admission custody', () => {
     }
   })
 
+  it('grants one idle slot when rounding would strand positive capacity, never a second', async () => {
+    resource.free = 400
+    await start(2, ['first.fifo', 'second.fifo'])
+    await jest.advanceTimersByTimeAsync(1200)
+    expect(receives).toHaveLength(1)
+    expect(receives[0].input.MaxNumberOfMessages).toBe(1)
+    await deliver(0, [message('held')])
+    await jest.advanceTimersByTimeAsync(1200)
+    expect(receives).toHaveLength(1)
+    jobs.get('held').resolve()
+    await jest.advanceTimersByTimeAsync(350)
+    expect(receives).toHaveLength(2)
+  })
+
+  it.each([0, 2, 20])('applies per-queue sizes and wait limits with a %i second wait', async waitTime => {
+    await start(30, ['one.fifo', 'fast.fifo', 'other.fifo'], {
+      waitTime,
+      batchLimit: 7,
+      singleMessageReceiveQueues: new Set(['admission-test_one.fifo']),
+      isSingleMessageFastPollQueue: name => name === 'admission-test_fast.fifo'
+    })
+    const byQueue = Object.fromEntries(receives.map(({ input }) => [
+      input.QueueUrl.split('/').pop(), [input.MaxNumberOfMessages, input.WaitTimeSeconds]
+    ]))
+    expect(byQueue).toEqual({
+      'admission-test_one.fifo': [1, waitTime || 20],
+      'admission-test_fast.fifo': [1, Math.min(5, waitTime)],
+      'admission-test_other.fifo': [7, waitTime || 20]
+    })
+  })
+
+  it('skips a failed or asynchronous selector without blocking other queues', async () => {
+    await start(5, ['a.fifo', 'b.fifo', 'c.fifo'], {
+      isSingleMessageFastPollQueue: name => {
+        if (name.endsWith('a.fifo')) throw new Error('unavailable')
+        if (name.endsWith('b.fifo')) return Promise.reject(new Error('unavailable'))
+        return false
+      }
+    })
+    expect(receives.map(({ input }) => input.QueueUrl.split('/').pop())).toEqual(['admission-test_c.fifo'])
+  })
+
   it('reuses completed independent siblings while a long callback continues', async () => {
     await start()
     await deliver(0, [message('slow'), message('fast-1'), message('fast-2'), message('fast-3')])

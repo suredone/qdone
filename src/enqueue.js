@@ -22,6 +22,7 @@ import {
   normalizeDLQName
 } from './qrlCache.js'
 import { getSQSClient } from './sqs.js'
+import { notifySend } from './sendNotifications.js'
 import {
   addDedupParamsToMessage,
   claimDedup,
@@ -293,6 +294,7 @@ async function sendPrepared (queue, params, opt, Command, custody) {
       if (custody.uncertain || !canRetry) throw error
       continue
     }
+    notifySend(cmd.input, data)
     if (!custody.ledger) return data
 
     // A classification error must not authorize cleanup of unaccounted inputs.
@@ -663,7 +665,9 @@ export async function enqueueBatch (pairs, options) {
     }))
     const qnames = [...new Set(normalizedPairs.map(pair => pair.qname))]
     phase = 'queue-prepare'
-    await Promise.all(qnames.map(qname => getOrCreateQueue(qname, opt)))
+    const lookups = qnames.map(qname => getOrCreateQueue(qname, opt))
+    if (options?.waitForSiblings === true) await awaitStarted(lookups, ledger, phase)
+    else await Promise.all(lookups)
     const qrlToQname = new Map()
     for (const [index, { qname, command, messageOptions }] of normalizedPairs.entries()) {
       phase = 'queue-prepare'

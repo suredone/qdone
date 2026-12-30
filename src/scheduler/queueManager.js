@@ -17,6 +17,10 @@ export class QueueManager {
     this.resolveSeconds = resolveSeconds
     this.selectedPairs = []
     this.icehouse = {}
+    this.refresh = 0
+    this.publishedRefresh = 0
+    this.pendingHints = new Set()
+    this.wakeIds = new Map()
     this.resolveTimeout = undefined
     this.shutdownRequested = false
     this.resolvePromise = this.resolveQueues()
@@ -44,7 +48,7 @@ export class QueueManager {
       const waitSeconds = !receiveError && this.opt.emptyReceiveBackoffSeconds !== undefined
         ? Math.min(newSecondsToWait, this.opt.emptyReceiveBackoffSeconds)
         : newSecondsToWait
-      const newEntry = { lastCheck: now, secondsToWait: waitSeconds, numEmptyReceives: numEmptyReceives + 1 }
+      const newEntry = { receiveError, lastCheck: now, secondsToWait: waitSeconds, numEmptyReceives: numEmptyReceives + 1 }
       this.icehouse[qrl] = newEntry
       if (this.opt.verbose) {
         console.error(chalk.blue('Sending queue to icehouse'), qrl, chalk.blue('for'), waitSeconds, chalk.blue('seconds'))
@@ -74,9 +78,28 @@ export class QueueManager {
     }
   }
 
+  // Bound optional lookups to a fraction of one 300ms receive tick. A stalled
+  // cache client must not accumulate another request on every discovery pass.
+  async checkActivity (qname, qrl) {
+    if (!this.icehouse[qrl]) return cheapIdleCheck(qname, qrl, this.opt)
+    const miss = { result: { idle: true } }
+    if (this.pendingHints.has(qrl)) return miss
+    this.pendingHints.add(qrl)
+    const lookup = cheapIdleCheck(qname, qrl, this.opt, true)
+      .finally(() => this.pendingHints.delete(qrl))
+    let timer
+    const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(miss), 100) })
+    try {
+      return await Promise.race([lookup, deadline])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async resolveQueues () {
     clearTimeout(this.resolveTimeout)
     if (this.shutdownRequested) return
+    const refresh = ++this.refresh
     this.resolveTimeout = setTimeout(() => {
       this.resolvePromise = this.resolveQueues()
     }, this.resolveSeconds * 1000)
@@ -96,8 +119,9 @@ export class QueueManager {
     const filteredPairs = pairs
       // first failed
       .filter(({ qname, qrl }) => {
-        const suf = this.opt.failSuffix + (this.opt.fifo ? '.fifo' : '')
-        const isFailQueue = qname.slice(-suf.length) === suf
+        // A wildcard can discover FIFO queues even when FIFO-only mode is off.
+        const { failSuffix, fifo } = this.opt
+        const isFailQueue = qname.endsWith(failSuffix + '.fifo') || (!fifo && qname.endsWith(failSuffix))
         return this.opt.includeFailed ? true : !isFailQueue
       })
       // next fifo
@@ -112,8 +136,9 @@ export class QueueManager {
         return this.opt.includeDead ? true : !isDead
       })
       // then icehouse
-      .filter(({ qname, qrl }) => !this.keepInIcehouse(qrl, now))
-
+      .filter(({ qname, qrl }) => !this.keepInIcehouse(qrl, now) ||
+        (this.opt.activeOnly && this.opt.cacheUri && !this.icehouse[qrl].receiveError))
+    const wakeIds = new Map()
     // Figure out which pairs are active
     const activePairs = []
     if (this.opt.activeOnly) {
@@ -121,17 +146,30 @@ export class QueueManager {
         console.error(chalk.blue('  checking active only'))
       }
       await Promise.all(filteredPairs.map(async ({ qname, qrl }) => {
-        const { result: { idle } } = await cheapIdleCheck(qname, qrl, this.opt)
+        const { result: { idle, wakeId } } = await this.checkActivity(qname, qrl)
+        if (wakeId) wakeIds.set(qrl, wakeId)
         debug({ idle, qname })
         if (!idle) activePairs.push({ qname, qrl })
       }))
     }
 
-    if (this.shutdownRequested) return
+    // Let a newer pass make progress while a slow one is waiting for SQS.
+    if (this.shutdownRequested || refresh < this.publishedRefresh) return
+    this.publishedRefresh = refresh
 
     // Figure out which queues we want to listen on, choosing between active and
     // all, filtering out failed queues if the user wants that
-    this.selectedPairs = (this.opt.activeOnly ? activePairs : filteredPairs)
+    for (const [qrl, wakeId] of wakeIds) {
+      if (wakeId !== this.wakeIds.get(qrl) && !this.icehouse[qrl]?.receiveError) delete this.icehouse[qrl]
+    }
+    // A timed-out optional lookup must not turn the same hint into a new one.
+    for (const { qrl } of pairs) {
+      if (!wakeIds.has(qrl) && this.icehouse[qrl] && this.wakeIds.has(qrl)) wakeIds.set(qrl, this.wakeIds.get(qrl))
+    }
+    this.wakeIds = wakeIds
+    this.selectedPairs = this.opt.activeOnly
+      ? activePairs.filter(({ qrl }) => !this.icehouse[qrl])
+      : filteredPairs
 
     // Randomize order
     this.selectedPairs.sort(() => 0.5 - Math.random())

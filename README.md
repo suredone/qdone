@@ -166,6 +166,26 @@ await enqueueBatch(
 )
 ```
 
+### Accepted send notifications
+
+To refresh discovery sooner, subscribe locally with Node's `diagnostics_channel`.
+A successful transport response can publish one `qdone:accepted` event containing
+the queue URL for immediate messages, and one `qdone:delayed` event containing
+`{ queueUrl, delays }` for positive per-message delays in seconds. Keep URLs within
+the application. Subscribers must catch their own errors and bound asynchronous
+work. QDone does not wait for observers or contact an external cache for them.
+
+Only uncontradicted successful entries with broker message IDs are included.
+A partial batch can notify before the call rejects. A local duplicate does not
+publish. A missing hint must leave regular discovery in place. An accepted send
+does not establish a new FIFO delivery, visibility, or a completed operation.
+
+For a worker that closes shared clients on callback exit, pass
+`{ waitForSiblings: true }` to `enqueueBatch`. A failed queue lookup or flush
+then waits for already-started siblings to settle before rejecting with the
+first error. This does not cancel or replay sibling sends. Calls without the
+option keep the usual fail-fast response.
+
 ### Failed jobs
 
 A command fails if it finishes with a non-zero exit code:
@@ -236,6 +256,29 @@ Looking for work on test1 (https://sqs.us-east-1.../qdone_test1)
 The worker will listen to each queue for the `--wait-time` period, then start
 over from the beginning.
 
+### Optional active-only wake hints
+
+A publisher sharing the worker's Redis cache may replace an empty observation
+after a confirmed send. At `<cachePrefix>cheap-idle-check:<queueURL>`, store
+`{"idle":false,"exists":true,"wakeId":"<unique ID>"}` for 30 seconds. The next
+normal discovery can select that queue, even during a successful-empty cooldown.
+Reusing an ID does not repeatedly cancel the cooldown. Receive-error backoff
+still applies.
+
+For confirmed per-message timers on standard queues, wrap that whole cache key
+in braces and append `:due`. Use a Redis sorted set with one member per due
+Unix second, scored by that same second. Set a nonempty string at that sorted
+set key plus `:pending` in the same atomic write. Derive the deadline from
+Redis TIME after acceptance, rounding up, and expire both keys after the
+longest delay plus rounding and 150 seconds of grace. Use a prefix without
+braces for Redis Cluster. The worker promotes elapsed seconds to one shared
+wake, discarding hints at least 150 seconds old.
+
+Scheduling and message custody stay with SQS. Missing or evicted hints fall
+back to ordinary discovery. A worker checks the timer marker with the existing
+idle read. Only marked queues need an extra script, with a bounded wait.
+No publisher is required and the worker does not shorten the polling interval.
+
 ### Long running jobs
 
 Workers prevent others from processing their job by automatically extending the
@@ -298,7 +341,41 @@ continue in the existing order within their received batch; a new receipt for a
 skipped message is independently admissible. SQS retention/redrive and application
 reconciliation still govern recovery, without a durable cross-receipt effect-order
 or exactly-once guarantee. This fence does not establish a confirmed lease when
-no error is returned. The legacy `worker` implementation is unchanged.
+no error is returned. This callback fence applies only to the concurrent consumer.
+
+### Committed FIFO predecessors
+
+For dedicated concurrent `processMessages()` FIFO consumers, set `fifo: true`
+so explicit queue names keep the `.fifo` suffix. Also pass an async
+`strictFifo({ queueName, messageId, messageGroupId, payload })` function. This
+is an application contract. The application must atomically check the current
+worker generation and committed predecessors, and reserve the operation before
+saying it is ready. Use a stable operation key and sequence from the workload
+across ordinary, retry and dead-letter queues. Broker delivery IDs can change.
+
+* Return `{ status: 'ready', commit }` for an eligible operation. The callback
+  runs once on this attempt. QDone then awaits `commit(callbackResult)`. Return
+  exactly `true` only after the effect is durably confirmed.
+* Return `{ status: 'completed' }` only for a verified prior effect. QDone may
+  delete this delivery without invoking the callback.
+* Return `{ status: 'blocked' }` for gaps, conflicting ownership or uncertainty.
+  Missing decisions, failed claims, callback exceptions and unconfirmed commits
+  also stop this group. Unresolved receipts remain undeleted for normal recovery.
+  Unrelated groups can continue. A lost delete reply can still lead to redelivery.
+
+QDone serializes overlapping batches per queue and group within one executor.
+`heldReceipts` counts locally withheld entries, including followers. Failed
+callbacks and lost receipts have separate existing counters. `reconciledEffects`
+counts verified completions skipped before delete. Neither counter proves deletion.
+Bound both hooks and make effects idempotent. The application must fence stale
+owners and reconcile interrupted claims, unknown outcomes and permanently missing
+predecessors, including a failure between claim and callback entry. Shutdown waits
+for these hooks. QDone never advances a durable sequence or replays a message.
+
+Before enabling, drain or fence every incompatible consumer of these workflows,
+including old binaries and the legacy worker. Keep the same fence during rollback.
+There is no CLI activation. Standard queues and FIFO workloads without this option
+keep their usual behavior, including continued FIFO callbacks after a failure.
 
 ### Dynamically removing queues
 
@@ -415,6 +492,110 @@ The output examples in this readme assume you are running qdone from an interact
 ```
 
 Each field in the above JSON except `event` and `timestamp` is optional and only appears when it contains data. Note that log events other than `JOB_FAILED` may be added in the future. Also note that warnings and errors not in the above JSON format will appear on stderr.
+
+### Concurrent worker delete results
+
+For `processMessages`, commit the business effect or assign durable recovery before the callback resolves.
+A successful callback makes the message eligible for deletion. A missing or ambiguous delete can still lead to
+redelivery. Use durable operation identity to avoid repeating completed effects and reconcile uncertain writes.
+
+The optional asynchronous `onDeleteResult({ queueName, messageId, delivery, status })` option receives one
+result per attempted receipt. The delivery fingerprint is the first 32 hex characters of SHA-256 over the
+receipt handle. Keep application identifiers private. A single matching success is `confirmed`, a single
+explicit error is `rejected`, and missing, conflicting or lost results are `unknown`. An SDK retry can
+conceal success on an earlier attempt. Even a confirmed delete only describes the handle presented.
+The handler runs after the SQS response and cannot veto a delete. Bound its latency and resolve only after
+recording the outcome. Handler failure is reported at shutdown without retrying any business operation.
+
+`getShutdownStatus()` adds counts across all `processMessages` registrations and reports the
+longest running age. Shutdown starts all drains together and closes shared clients after every
+registration settles. Prefer one call with a queue list if using `forceTerminateActiveJobs()`,
+which still targets only the most recent executor. Status includes `pendingDeletes` through
+settlement and cleanup, plus cumulative
+`confirmedDeletes`, `rejectedDeletes`, `unknownDeletes` and `deleteHandoffFailures`. Count pending
+deletes separately from tracked jobs, which can leave the indexes while another pass still awaits a reply.
+A drained worker can have historical rejected or unknown deletes. Inspect those outcomes separately.
+
+### Queue-specific concurrent receives
+
+Pass these options to `processMessages`. Names include the full prefix and any FIFO suffix.
+
+- `singleMessageReceiveQueues` is a Set of exact names that should receive only one message at a time.
+  A later receive may still run while an earlier batch executes.
+- `isSingleMessageFastPollQueue(name)` returns a boolean synchronously. A true result limits the
+  receive to one message and caps its wait at five seconds, preserving a shorter wait including
+  explicit `waitTime: 0`. A failed, asynchronous or invalid selector skips that queue for the pass.
+  Short polls can increase requests and cost. Leave this unset for ordinary long polling.
+- An idle consumer with positive residual capacity can reserve one slot even if rounding would
+  give it zero. The exception does not apply while a job or receive is outstanding or any resource
+  factor blocks admission.
+
+For a bounded shutdown on selected queues, pass `pendingReceiveDrain` with a `queues` Set,
+a positive integer `timeoutMs` and a synchronous `allowed()` that must return true both at
+shutdown and when the poll resolves. This takes precedence over a general drain flag and is
+incompatible with managed intake. Other pending receives are cancelled immediately. The
+deadline applies only to pending receives. Started jobs still drain normally.
+
+`getShutdownStatus().cancelledReceives` counts local cancellations including late responses
+declined by policy. SQS may have accepted a receive even if the client stopped waiting. Such
+messages remain subject to visibility expiry and redelivery. Use idempotent handlers.
+
+### Serial command visibility
+
+The serial worker keeps renewing visibility during an orderly shutdown while the command runs.
+It cancels local maintenance when the child finishes. A request already sent may still take effect.
+Renewal uses whole seconds and accounts for the time since the receive request, with five seconds
+reserved at the [SQS visibility ceiling](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/best-practices-processing-messages-timely-manner.html).
+Use resumable operations for work that can exceed the broker's limit.
+
+If an active renewal reports `ReceiptHandleIsInvalid` or `MessageNotInflight`, the child continues.
+The worker reports `SERIAL_RECEIPT_LOST` unless logging is disabled. It skips delete and deduplication
+cleanup for a known stale receipt. A changed delivery identity also blocks cleanup. The serial API
+includes an `unsettledReceipts` count on these outcomes, separately from command successes and failures.
+A transient error alone does not prove permanent loss. Keep external effects idempotent and reconcile
+uncertain results before repeating them. The absence of an alert cannot prove exclusive ownership.
+
+### Closing receive intake
+
+For a planned stop, set `drainPendingReceives: true` on the concurrent consumer
+or use `qdone worker --drain-pending-receives`. A successful late poll still runs
+its callback or serial command and follows the usual acknowledgment path. Budget
+for the long poll, the work and final maintenance. The default cancellation
+behavior remains available without managed intake. `--drain` alone means exit
+when no work remains.
+
+A supervisor can start a worker closed and pause or resume it. For
+`processMessages` and the serial `listen` API, pass a cheap synchronous
+`receivePermit()` returning exactly `true` only while the worker has permission.
+Throws, promises and all other results close intake. Check local state refreshed
+outside the receive loop. The serial API reports `paused: true` when blocked.
+Do not conclude the queue is empty. Both engines check before a new receive and
+again inside every SDK transport attempt. Managed intake also drains pending
+receives on shutdown. A new permission cannot undo shutdown. Discovery and
+maintenance are separate from receiving.
+
+For the CLI, supply `--receive-permit-file /run/example/worker-1.json`, one
+private local path per worker. Each launch emits a fresh `workerId` in a
+`RECEIVE_PERMIT_REQUIRED` JSON event on stderr. The supervisor must verify the
+launch, then atomically replace the file with a JSON record like this one,
+using the actual ID and a short absolute expiry in Unix **milliseconds**.
+
+```json
+{"workerId":"<launch ID>","sequence":1,"accepting":true,"expiresAt":1800000000000}
+```
+
+Use a strictly higher nonnegative safe integer sequence for every renewal,
+pause (`accepting: false`) and resume. An observed grant for another launch
+supersedes an admitted worker permanently. QDone never writes or clears the
+record. Keep the file under 1 KiB in a trusted supervisor-owned directory on
+local storage with read-only access for the worker. A missing, unreadable,
+malformed or expired grant stops new polls. Restart requires a fresh grant.
+
+The supervisor owns authorization, expiry, ordering of writes and recovery.
+Closing intake cannot cancel a request handed to the transport. Let outstanding
+work finish and verify settlement or durable recovery before retiring a worker.
+A missing response, forced termination or failed acknowledgment can still lead
+to redelivery. Make effects idempotent and track their durable outcome separately.
 
 ## Worker Shutdown Behavior
 
@@ -595,6 +776,7 @@ If a queue name ends with the * (wildcard) character, worker will listen on all 
     --empty-receive-backoff-seconds number
                               Cap on the wait after an empty receive, 1 to 120 seconds. Receive
                               errors keep the escalating backoff.
+    --receive-permit-file     Path to a local supervisor grant for this launch
     --drain-pending-receives  On shutdown, wait for in-flight receives and run the jobs they return
                               instead of cancelling them.
     --drain                   Run until no more work is found and quit. NOTE: if used with

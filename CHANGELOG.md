@@ -1,5 +1,28 @@
 # Changelog
 
+v2.4.1 (December 2026)
+-----------------------
+
+- Workers using Redis Cluster can now exit after a late topology reply during
+  shutdown. The cache still refreshes the cluster slot map once a minute.
+
+v2.4.0 (December 2026)
+-----------------------
+
+- Both worker engines can stop intake while finishing outstanding receives. Local
+  receive permits are optional. Concurrent workers also support per-queue batch,
+  polling and shutdown policies. Existing polling and concurrency limits remain.
+- Active-only discovery recognizes immediate and delayed wake hints. Producers can
+  observe accepted entries via `diagnostics_channel` and optionally wait for
+  sibling batch sends on failure. Broker delays and normal discovery still apply.
+- Concurrent workers track each batch delete through settlement, report ambiguous
+  outcomes separately and retain deduplication keys unless deletion is confirmed.
+  Shutdown reports cover all registrations. The optional `strictFifo` contract
+  requires an application that durably checks predecessors and commits effects.
+- Serial workers stop extending visibility when the command finishes and skip
+  deletion after known receipt loss. Failed or unconfirmed work can redeliver.
+- The npm package includes the registry-backed shrinkwrap and both module formats.
+
 v2.3.0 (October 2026)
 -----------------------
 

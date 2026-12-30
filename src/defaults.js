@@ -106,6 +106,10 @@ export function getOptionsWithDefaults (options) {
   // For API invocations don't force caller to supply default options
   if (!options) options = {}
 
+  if (options.receivePermit !== undefined && typeof options.receivePermit !== 'function') {
+    throw new Error('receivePermit must be a function.')
+  }
+
   // Activate DLQ if any sub-option is set. Use ?? so that undefined (not
   // passed) falls through to the default, while explicit false is preserved.
   const hasDlqSubOption = !!(options['dlq-suffix'] || options['dlq-after'] || options['dlq-name'] || options.dlqSuffix || options.dlqAfter || options.dlqName)
@@ -148,11 +152,12 @@ export function getOptionsWithDefaults (options) {
     tags: options.tags || undefined,
 
     // Worker
+    receivePermit: options.receivePermit,
     waitTime: options.waitTime || options['wait-time'] || process.env.QDONE_WAIT_TIME || defaults.waitTime,
     killAfter: options.killAfter || options['kill-after'] || process.env.QDONE_KILL_AFTER || defaults.killAfter,
     archive: options.archive || process.env.QDONE_ARCHIVE === 'true' || defaults.archive,
     activeOnly: options.activeOnly || options['active-only'] || process.env.QDONE_ACTIVE_ONLY === 'true' || defaults.activeOnly,
-    drainPendingReceives: options.drainPendingReceives === true || options['drain-pending-receives'] === true ||
+    drainPendingReceives: !!options.receivePermit || options.drainPendingReceives === true || options['drain-pending-receives'] === true ||
       process.env.QDONE_DRAIN_PENDING_RECEIVES === 'true',
     batchLimit: firstGiven(options.batchLimit, options['batch-limit'], envInteger('QDONE_BATCH_LIMIT'), defaults.batchLimit),
     emptyReceiveBackoffSeconds: firstGiven(
@@ -160,6 +165,7 @@ export function getOptionsWithDefaults (options) {
     ),
     maxConcurrentJobs: options.maxConcurrentJobs || process.env.QDONE_MAX_CONCURRENT_JOBS || defaults.maxConcurrentJobs,
     maxMemoryPercent: options.maxMemoryPercent || process.env.QDONE_MAX_MEMORY_PERCENT || defaults.maxMemoryPercent,
+    strictFifo: options.strictFifo,
 
     // Idle Queues
     idleFor: options.idleFor || options['idle-for'] || process.env.QDONE_IDLE_FOR || defaults.idleFor,
@@ -170,6 +176,7 @@ export function getOptionsWithDefaults (options) {
     overwrite: options.overwrite || process.env.QDONE_OVERWRITE === 'true' || defaults.overwrite,
 
     // Dependency injection
+    onDeleteResult: options.onDeleteResult,
     Redis: options.Redis,
     forceKillDelayMs: options.forceKillDelayMs,
     forceSignalTimeoutMs: options.forceSignalTimeoutMs,
@@ -181,6 +188,9 @@ export function getOptionsWithDefaults (options) {
   process.env.AWS_REGION = opt.region
 
   // Validation
+  if (opt.onDeleteResult !== undefined && typeof opt.onDeleteResult !== 'function') {
+    throw new Error('onDeleteResult must be a function.')
+  }
   if (!Number.isInteger(opt.batchLimit) || opt.batchLimit < 1 || opt.batchLimit > 10) {
     throw new Error('batchLimit must be an integer between 1 and 10.')
   }
@@ -200,6 +210,10 @@ export function getOptionsWithDefaults (options) {
   opt.maxConcurrentJobs = validateInteger(opt, 'maxConcurrentJobs')
   opt.maxMemoryPercent = validateInteger(opt, 'maxMemoryPercent')
   opt.idleFor = validateInteger(opt, 'idleFor')
+
+  if (opt.strictFifo !== undefined && typeof opt.strictFifo !== 'function') {
+    throw new Error('strictFifo requires an application claim function.')
+  }
 
   validateQueueName(opt, 'region')
   validateQueueName(opt, 'prefix')
