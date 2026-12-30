@@ -236,39 +236,68 @@ function definitiveRequestError (error) {
     error.$metadata.httpStatusCode !== 408
 }
 
+async function verifyRetryOwners (params, opt, custody) {
+  // Include the Redis round trip and the slowest sibling in the remaining lifetime check.
+  const start = performance.now()
+  const messages = params.Entries ?? [params]
+  const checks = await Promise.allSettled(messages.map(message => pendingDedupTTL(message, opt)))
+  const elapsed = Math.ceil(performance.now() - start)
+  const invalid = messages.filter((message, index) => {
+    const check = checks[index]
+    return check.status !== 'fulfilled' || !Number.isSafeInteger(check.value) || check.value <= elapsed
+  })
+  if (!invalid.length) return params
+  if (!custody.ledger) throw new Error('Could not verify pending deduplication ownership')
+
+  const blocked = new Set(invalid.map(message => message.MessageGroupId))
+  const Entries = messages.filter(message => {
+    if (!invalid.includes(message) && !(opt.fifo && blocked.has(message.MessageGroupId))) return true
+    custody.excluded.add(message)
+    return false
+  })
+  return { ...params, Entries }
+}
+
 async function sendPrepared (queue, params, opt, Command, custody) {
   const client = getSQSClient()
-  let cmd = new Command(params)
   const backoff = new ExponentialBackoff(opt.sendRetries)
-  const send = async attemptNumber => {
-    if (attemptNumber > 1 && opt.externalDedup) {
-      // Include the Redis round trip and the slowest sibling in the remaining lifetime check.
-      const start = performance.now()
-      const checks = await Promise.allSettled((params.Entries ?? [params]).map(message => pendingDedupTTL(message, opt)))
-      const elapsed = Math.ceil(performance.now() - start)
-      if (checks.some(check => check.status !== 'fulfilled' || !Number.isSafeInteger(check.value) || check.value <= elapsed)) {
-        throw new Error('Could not verify pending deduplication ownership')
-      }
+  const canVerify = !opt.externalDedup || opt.dedupProtocol === 'owner-v1'
+  // A stalled initial claim reply (or a slow sibling) can consume the entire reservation.
+  if (opt.externalDedup && canVerify && performance.now() - custody.claimStarted >= opt.dedupPeriod * 1000) {
+    throw new Error('Initial deduplication reservation deadline passed')
+  }
+  // Transport exceptions and individual rejections spend the same attempt budget.
+  for (let attempt = 1; attempt <= backoff.maxRetries; attempt++) {
+    if (attempt > 1) {
+      await backoff.delay(attempt - 1)
+      if (opt.externalDedup) params = await verifyRetryOwners(params, opt, custody)
+      if (params.Entries?.length === 0) return
     }
-    if (Command === SendMessageCommand) cmd.input.attemptNumber = attemptNumber
+    const canRetry = canVerify && attempt < backoff.maxRetries
+    const cmd = new Command(params)
+    if (Command === SendMessageCommand) cmd.input.attemptNumber = attempt
     custody.started = true
+    let data
     try {
-      return await client.send(cmd)
+      data = await client.send(cmd)
     } catch (error) {
-      if (!definitiveRequestError(error)) custody.uncertain = true
-      throw error
+      custody.uncertain = !definitiveRequestError(error)
+      if (error instanceof QueueDoesNotExist) {
+        qrlCacheInvalidate(normalizeQueueName(queue, opt))
+        params = { ...params, QueueUrl: await getOrCreateQueue(queue, opt) }
+      }
+      if (custody.uncertain || !canRetry) throw error
+      continue
     }
+    if (!custody.ledger) return data
+
+    // A classification error must not authorize cleanup of unaccounted inputs.
+    custody.uncertain = true
+    const Entries = await settleBatch(params.Entries, data, opt, custody.ledger, canRetry)
+    custody.uncertain = false
+    if (!Entries.length) return
+    params = { ...params, Entries }
   }
-  const shouldRetry = async (result, error) => {
-    if (error instanceof QueueDoesNotExist) {
-      qrlCacheInvalidate(normalizeQueueName(queue, opt))
-      params.QueueUrl = await getOrCreateQueue(queue, opt)
-      cmd = new Command(params)
-    }
-    if (custody.uncertain || (opt.externalDedup && opt.dedupProtocol !== 'owner-v1')) return false
-    return definitiveRequestError(error)
-  }
-  return backoff.run(send, shouldRetry)
 }
 
 function knownAcceptance (outcome) {
@@ -339,6 +368,7 @@ async function claim (message, opt) {
 
 export async function sendMessage (qrl, queue, command, opt, messageOptions) {
   const params = { QueueUrl: qrl, ...formatMessage(command, null, opt, messageOptions) }
+  const claimStarted = performance.now()
   const admission = await claim(params, opt)
   const fail = ({ failure, ...outcome }, context = failure) =>
     new EnqueueAcceptanceError([{ Id: '0', ...outcome }], [], false, context)
@@ -348,7 +378,7 @@ export async function sendMessage (qrl, queue, command, opt, messageOptions) {
   if (admission.status === 'deduplicated') return { MessageId: admission.MessageId, Deduplicated: 'confirmed' }
   if (admission.status !== 'claimed') throw fail(admission)
 
-  const custody = { started: false, uncertain: false }
+  const custody = { started: false, uncertain: false, claimStarted }
   let data
   try {
     data = await sendPrepared(queue, params, opt, SendMessageCommand, custody)
@@ -394,7 +424,7 @@ function correlate (messages, data) {
         invalid = true
         continue
       }
-      rows.set(row.Id, { success, MessageId: row.MessageId })
+      rows.set(row.Id, { success, MessageId: row.MessageId, retryable: !success && row.SenderFault === false })
     }
   }
   return { rows, invalid: invalid || rows.size !== expected.size }
@@ -440,7 +470,17 @@ async function awaitStarted (promises, ledger, phase) {
   return settled.map(result => result.value)
 }
 
+async function claimAfter (previous, message, opt) {
+  if (previous) {
+    const prior = await previous
+    if (!prior || prior.status === 'unknown') return
+  }
+  return claim(message, opt)
+}
+
 async function prepareBatch (batch, opt, ledger) {
+  // Numeric reservations cannot be rolled back. Defer only same-group legacy FIFO followers.
+  const tails = opt.fifo && opt.externalDedup && opt.dedupProtocol === 'legacy' ? new Map() : null
   const ready = await awaitStarted(batch.map(async message => {
     if (opt.externalDedup && opt.dedupProtocol === 'owner-v1') {
       const dedupId = messageDedupId(message)
@@ -451,23 +491,19 @@ async function prepareBatch (batch, opt, ledger) {
       }
       ledger.owners.set(dedupId, message.Id)
     }
-    const admission = await claim(message, opt)
+    const pending = claimAfter(tails?.get(message.MessageGroupId), message, opt)
+    tails?.set(message.MessageGroupId, pending)
+    const admission = await pending
+    if (!admission) return false
     if (admission.status === 'claimed') return true
     complete(ledger, message, admission)
     return false
   }), ledger, 'entry-prepare')
-  const blockedGroups = new Set()
-  return batch.filter((message, index) => {
-    if (ledger.failed && opt.fifo && opt.externalDedup && opt.dedupProtocol === 'legacy') {
-      // A legacy claim cannot be rolled back, but it must not pass an unresolved predecessor.
-      if (ledger.outcomes.get(message.Id).status === 'unknown') blockedGroups.add(message.MessageGroupId)
-      if (blockedGroups.has(message.MessageGroupId)) return false
-    }
-    return ready[index]
-  })
+  return batch.filter((message, index) => ready[index])
 }
 
 async function flushBatch (qrl, queue, batch, opt, ledger) {
+  const claimStarted = performance.now()
   const messages = await prepareBatch(batch, opt, ledger)
   if (!messages.length) return
   // Numeric reservations have no owner to release. Finish an already claimed legacy batch even
@@ -477,27 +513,51 @@ async function flushBatch (qrl, queue, batch, opt, ledger) {
     return
   }
 
-  const custody = { started: false, uncertain: false }
-  let data
+  const custody = { started: false, uncertain: false, claimStarted, ledger, excluded: new Set() }
   try {
-    data = await sendMessageBatch(qrl, queue, messages, opt, custody)
+    await sendMessageBatch(qrl, queue, messages, opt, custody)
   } catch (error) {
     recordFailure(ledger, 'sqs-send', error)
-    await awaitStarted(messages.map(async message => {
-      const outcome = custody.uncertain
-        ? { status: 'unknown', reason: 'send' }
-        : await rejected(message, custody.started ? 'broker-request' : 'not-sent', opt)
-      complete(ledger, message, outcome)
-    }), ledger, 'entry-settle')
-    return
   }
+  // A later error only affects inputs still awaiting a result. Entries excluded before the
+  // retry have a prior definite rejection even if the remaining request lost its reply.
+  const pending = messages.filter(message => ledger.outcomes.get(message.Id).status === 'notAttempted')
+  await awaitStarted(pending.map(async message => {
+    const excluded = custody.excluded.has(message)
+    const reason = excluded ? 'ownership' : custody.started ? 'broker-request' : 'not-sent'
+    const outcome = custody.uncertain && !excluded
+      ? { status: 'unknown', reason: 'send' }
+      : await rejected(message, reason, opt)
+    complete(ledger, message, outcome)
+  }), ledger, 'entry-settle')
+}
 
+function retrySubset (messages, rows, opt) {
+  const blocked = new Set()
+  if (opt.fifo) {
+    const pending = new Set()
+    for (const { Id, MessageGroupId } of messages) {
+      if (typeof MessageGroupId !== 'string' || !MessageGroupId) return []
+      const row = rows.get(Id)
+      // Never place an earlier rejection behind a later acceptance, or pass a terminal failure.
+      if (row.retryable) pending.add(MessageGroupId)
+      else if (!row.success || pending.has(MessageGroupId)) blocked.add(MessageGroupId)
+    }
+  }
+  return messages.filter(message => rows.get(message.Id).retryable && !blocked.has(message.MessageGroupId))
+}
+
+async function settleBatch (messages, data, opt, ledger, canRetry) {
   const { rows, invalid } = correlate(messages, data)
   if (invalid) ledger.protocolFailure = true
-  if (invalid || [...rows.values()].some(row => !row?.success)) ledger.failed = true
-  const definite = !invalid && !custody.uncertain && data.$metadata?.attempts === 1
+  const metadata = data?.$metadata
+  const definite = !invalid && metadata?.attempts === 1 &&
+    (metadata.httpStatusCode === undefined || metadata.httpStatusCode === 200)
+  const retry = canRetry && definite ? retrySubset(messages, rows, opt) : []
+  if (invalid || messages.some(message => !rows.get(message.Id).success && !retry.includes(message))) ledger.failed = true
   const request = ++ledger.requestCount
   await awaitStarted(messages.map(async message => {
+    if (retry.includes(message)) return
     const row = rows.get(message.Id)
     if (row?.success) {
       const outcome = await accepted(message, row.MessageId, opt)
@@ -510,6 +570,7 @@ async function flushBatch (qrl, queue, batch, opt, ledger) {
       complete(ledger, message, outcome)
     }
   }), ledger, 'entry-settle')
+  return retry
 }
 
 function finalize (ledger) {

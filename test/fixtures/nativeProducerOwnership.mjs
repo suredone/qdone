@@ -365,6 +365,68 @@ try {
       }
     })
 
+    await test('partial retries preserve prepared owners and confirm each accepted prefix', async () => {
+      const opt = opts('subset', { sendRetries: 3, fifo: true })
+      const previous = ExponentialBackoff.prototype.delay
+      const delays = []
+      ExponentialBackoff.prototype.delay = async attempt => {
+        delays.push(attempt)
+        assert.match(await redis.get(key('first', opt)), /:accepted:ack-0$/)
+        assert.match(await redis.get(key('second', opt)), attempt === 1 ? /:pending:$/ : /:accepted:ack-1$/)
+        assert.match(await redis.get(key('third', opt)), /:pending:$/)
+      }
+      try {
+        sendBatch = async ({ Entries }) => ({
+          ...batch(Entries.slice(0, 1)),
+          Failed: Entries.slice(1).map(({ Id }) => ({ Id, SenderFault: false, Code: 'InternalError' }))
+        })
+        const pairs = jobs('first', 'second', 'third')
+        const result = await enqueueBatch(pairs, opt)
+        assert.deepEqual(delays, [1, 2])
+        assert.deepEqual(sendCalls[1].Entries, sendCalls[0].Entries.slice(1))
+        assert.deepEqual(sendCalls[2].Entries, sendCalls[0].Entries.slice(2))
+        assert.deepEqual(result.results.map(row => row.Id), ['0', '1', '2'])
+        const duplicates = await enqueueBatch(pairs, opt)
+        assert.deepEqual(duplicates.results.map(row => row.Deduplicated), Array(3).fill('confirmed'))
+        assert.equal(sendCalls.length, 3)
+      } finally {
+        ExponentialBackoff.prototype.delay = previous
+      }
+    })
+
+    await test('a stalled claim reply cannot outlive the original reservation', async () => {
+      const opt = opts('claim-expiry', { dedupPeriod: 1, fifo: true })
+      const firstClaim = gate()
+      const resume = gate()
+      const evaluate = redis.eval.bind(redis)
+      let stalled = false
+      redis.eval = async (...args) => {
+        const result = await evaluate(...args)
+        if (!stalled && result[0] === 'claimed') {
+          stalled = true
+          firstClaim.release()
+          await resume.promise
+        }
+        return result
+      }
+      const original = enqueueBatch(jobs('stalled'), opt).catch(e => e)
+      try {
+        await within(firstClaim.promise, 'initial reservation')
+        await delay(1050)
+        assert.equal(await redis.exists(key('stalled', opt)), 0)
+        const next = await enqueueBatch(jobs('stalled'), { ...opt, dedupPeriod: 30 })
+        assert.equal(next.numFlushed, 1)
+      } finally {
+        resume.release()
+        redis.eval = evaluate
+      }
+      const failure = assertTyped(await original)
+      assert.equal(failure.outcomes[0].status, 'rejected')
+      assert.equal(sendCalls.length, 1)
+      const token = sendCalls[0].Entries[0].MessageAttributes.QdoneDeduplicationOwner.StringValue
+      assert.equal(await redis.get(key('stalled', opt)), 'owner-v1:' + token + ':0:accepted:ack-0')
+    })
+
     await test('later chunks reuse the newly recreated queue URL', async () => {
       const opt = opts('later-chunk', { sendRetries: 2, fifo: true })
       let lookups = 0
