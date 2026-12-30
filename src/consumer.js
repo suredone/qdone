@@ -3,7 +3,7 @@
  */
 
 import { freemem, totalmem, cpus } from 'os'
-import { ReceiveMessageCommand, QueueDoesNotExist } from '@aws-sdk/client-sqs'
+import { QueueDoesNotExist } from '@aws-sdk/client-sqs'
 import chalk from 'chalk'
 import Debug from 'debug'
 
@@ -12,12 +12,14 @@ import { QueueManager } from './scheduler/queueManager.js'
 import { JobExecutor } from './scheduler/jobExecutor.js'
 import { getOptionsWithDefaults } from './defaults.js'
 import { getSQSClient, shutdownSQSClient } from './sqs.js'
+import { IntakeClosed, mayReceive, receiveCommand } from './receiveIntake.js'
 import { shutdownCache } from './cache.js'
 
 const debug = Debug('qdone:consumer')
 
 // Global flag for shutdown request
 let shutdownRequested = false
+const stopping = () => shutdownRequested
 const shutdownCallbacks = []
 let shutdownPromise
 let shutdownPhase = 'running'
@@ -78,7 +80,7 @@ export async function getMessages (qrl, opt, maxMessages, abortSignal) {
     VisibilityTimeout: 120,
     WaitTimeSeconds: opt.waitTime
   }
-  const response = await getSQSClient().send(new ReceiveMessageCommand(params), { abortSignal })
+  const response = await getSQSClient().send(receiveCommand(params, opt, stopping), { abortSignal })
   // debug('ReceiveMessage response', response)
   return response.Messages || []
 }
@@ -203,6 +205,7 @@ export async function processMessages (queues, callback, options) {
         }
       }
     } catch (e) {
+      if (e instanceof IntakeClosed) return
       // Retain the original receive/execute-error backoff even with an empty-receive cap.
       // Back off through the icehouse and swallow it. listen() is called
       // fire-and-forget, so rethrowing surfaces as an unhandled rejection (which
@@ -277,14 +280,14 @@ export async function processMessages (queues, callback, options) {
     for (const { qname, qrl } of queueManager.getPairs()) {
       // const qcount = jobExecutor.runningJobCountForQueue(qname)
       // console.log({ evaluating: { qname, qrl, qcount, jobsLeft, activeQrlsHasQrl: activeQrls.has(qrl) } })
-      if (jobsLeft <= 0) break
+      if (jobsLeft <= 0 || !mayReceive(opt, stopping)) break
       if (listeningQrls.has(qrl)) continue
       const maxMessages = Math.min(opt.batchLimit, jobsLeft)
       scheduleListen(qname, qrl, maxMessages)
       jobsLeft -= maxMessages
       // debug({ listenedTo: { qname, maxMessages, jobsLeft } })
     }
-    await delay(300)
+    if (!shutdownRequested) await delay(300)
   }
   if (shutdownPromise) await shutdownPromise
   debug('after all')
