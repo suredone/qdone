@@ -6,6 +6,7 @@ const debug = Debug('qdone:cache')
 class UsageError extends Error {}
 
 let client
+let refreshTimer
 // Set by the consumer's shutdown: a dedup or idle check that runs after the cache was closed must not
 // open a fresh connection and keep the process alive.
 let shutdownRequested = false
@@ -49,7 +50,18 @@ export function getCacheClient (opt) {
       client = new RedisClass(url.toString())
     } else if (url.protocol === 'redis-cluster:' || url.protocol === 'rediss-cluster:') {
       const { nodes, clusterOptions } = clusterOptionsFromUri(url)
-      client = new RedisClass.Cluster(nodes, clusterOptions)
+      if (RedisClass.Cluster === Redis.Cluster) {
+        // ioredis can rearm its timer when a slot reply arrives after QUIT. Own the
+        // interval so a late reply cannot keep a closed worker alive.
+        const cluster = new Redis.Cluster(nodes, { ...clusterOptions, slotsRefreshInterval: 0 })
+        refreshTimer = setInterval(() => {
+          if (cluster.status === 'ready') cluster.refreshSlotsCache()
+        }, clusterOptions.slotsRefreshInterval)
+        refreshTimer.unref()
+        client = cluster
+      } else {
+        client = new RedisClass.Cluster(nodes, clusterOptions)
+      }
     } else {
       throw new UsageError(`Only redis://, rediss://, redis-cluster:// or rediss-cluster:// URLs are supported. Got: ${url.protocol}`)
     }
@@ -66,6 +78,12 @@ export function getCacheClient (opt) {
 export async function shutdownCache () {
   if (shutdownRequested) return
   shutdownRequested = true
+  await closeCache()
+}
+
+async function closeCache () {
+  clearInterval(refreshTimer)
+  refreshTimer = undefined
   const cacheClient = client
   client = undefined
   if (cacheClient) await cacheClient.quit()
@@ -76,10 +94,8 @@ export async function shutdownCache () {
  * start over with a fresh connection.
  */
 export async function resetCache () {
-  const cacheClient = client
-  client = undefined
   shutdownRequested = false
-  if (cacheClient) await cacheClient.quit()
+  await closeCache()
 }
 
 /**

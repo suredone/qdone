@@ -2,6 +2,7 @@
 
 import { jest } from '@jest/globals'
 import Redis from 'ioredis-mock'
+import IORedis from 'ioredis'
 import { URL } from 'url'
 import {
   clusterOptionsFromUri,
@@ -126,5 +127,33 @@ describe('shutdownCache', () => {
     expect(() => getCacheClient(opt)).toThrow('qdone cache is shut down')
     await resetCache()
     expect(() => getCacheClient(opt)).not.toThrow()
+  })
+})
+
+describe('Redis Cluster refresh during shutdown', () => {
+  test.each([shutdownCache, resetCache])('%p stops refresh even with a late slot reply', async close => {
+    jest.useFakeTimers({ doNotFake: ['nextTick'] })
+    try {
+      // Exercise the real cluster scheduler while holding only the second CLUSTER SLOTS reply.
+      const slots = [[0, 16383, ['127.0.0.1', 6379]]]
+      let respond
+      const requests = jest.spyOn(IORedis.prototype, 'cluster')
+        .mockImplementationOnce((command, done) => done(null, slots))
+        .mockImplementation((command, done) => { respond = done })
+      jest.spyOn(IORedis.Cluster.prototype, 'cluster').mockImplementation((command, done) => done(null, 'cluster_state:ok\r\n'))
+      const cluster = getCacheClient({ cacheUri: 'redis-cluster://127.0.0.1' })
+      await new Promise(resolve => cluster.once('ready', resolve))
+      jest.advanceTimersByTime(60000)
+      expect(requests).toHaveBeenCalledTimes(2)
+      await close()
+      respond(null, slots)
+      jest.advanceTimersByTime(120000)
+      expect(requests).toHaveBeenCalledTimes(2)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.restoreAllMocks()
+      jest.useRealTimers()
+      await resetCache()
+    }
   })
 })

@@ -1,5 +1,11 @@
 # Changelog
 
+v2.4.1 (December 2026)
+-----------------------
+
+- Workers using Redis Cluster can now exit after a late topology reply during
+  shutdown. The cache still refreshes the cluster slot map once a minute.
+
 v2.4.0 (December 2026)
 -----------------------
 
