@@ -168,6 +168,7 @@ export function getOptionsWithDefaults (options) {
     overwrite: options.overwrite || process.env.QDONE_OVERWRITE === 'true' || defaults.overwrite,
 
     // Dependency injection
+    onDeleteResult: options.onDeleteResult,
     Redis: options.Redis,
     forceKillDelayMs: options.forceKillDelayMs,
     forceSignalTimeoutMs: options.forceSignalTimeoutMs,
@@ -179,6 +180,9 @@ export function getOptionsWithDefaults (options) {
   process.env.AWS_REGION = opt.region
 
   // Validation
+  if (opt.onDeleteResult !== undefined && typeof opt.onDeleteResult !== 'function') {
+    throw new Error('onDeleteResult must be a function.')
+  }
   if (!Number.isInteger(opt.batchLimit) || opt.batchLimit < 1 || opt.batchLimit > 10) {
     throw new Error('batchLimit must be an integer between 1 and 10.')
   }
