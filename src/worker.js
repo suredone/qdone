@@ -34,6 +34,7 @@ function maintainReceipt (job, qname, qrl, opt, requestedAt) {
   const controller = new AbortController()
   const started = performance.now()
   let timeout = 30
+  let visibilityUntil = started + timeout * 1000
   let lost = false
   let timer = setTimeout(renew, timeout * 500)
 
@@ -63,7 +64,7 @@ function maintainReceipt (job, qname, qrl, opt, requestedAt) {
     const commandSeconds = opt.killAfter - (now - started) / 1000
     const remaining = Math.floor(Math.min(brokerSeconds, commandSeconds))
     timeout = Math.min(timeout * 2, remaining)
-    if (!(timeout > 0)) return
+    if (!(timeout > 0) || now + timeout * 1000 <= visibilityUntil) return
 
     try {
       await getSQSClient().send(new ChangeMessageVisibilityCommand({
@@ -72,7 +73,9 @@ function maintainReceipt (job, qname, qrl, opt, requestedAt) {
         VisibilityTimeout: timeout
       }), { abortSignal: controller.signal })
       if (controller.signal.aborted || !ownsReceipt()) return
-      if (timeout < remaining) timer = setTimeout(renew, timeout * 500)
+      // A slow reply must not postpone renewal beyond a lease that began at dispatch.
+      visibilityUntil = now + timeout * 1000
+      if (timeout < remaining) timer = setTimeout(renew, Math.max(0, now + timeout * 500 - performance.now()))
     } catch (err) {
       if (controller.signal.aborted) return
       if (err?.name === 'ReceiptHandleIsInvalid' || err?.name === 'MessageNotInflight') retire(err.name)
@@ -171,6 +174,11 @@ export async function executeJob (job, qname, qrl, opt, requestedAt = performanc
     receipt.stop()
     clearTimeout(treeKiller)
     clearTimeout(sigKillTimeout)
+    const failure = { noJobs: 0, jobsSucceeded: 0, jobsFailed: 1 }
+    if (!receipt.ownsReceipt()) {
+      if (!opt.disableLog) console.log(JSON.stringify({ event: 'JOB_FAILED', timestamp: new Date(), unsettledReceipt: true }))
+      return { ...failure, unsettledReceipts: 1 }
+    }
     if (opt.verbose) {
       const { code, signal, stdout, stderr } = err
       console.error(chalk.red('  FAILED'))
@@ -193,8 +201,7 @@ export async function executeJob (job, qname, qrl, opt, requestedAt = performanc
         errorMessage: err.toString().split('\n').slice(1).join('\n').trim() || undefined
       }))
     }
-    const failure = { noJobs: 0, jobsSucceeded: 0, jobsFailed: 1 }
-    return receipt.ownsReceipt() ? failure : { ...failure, unsettledReceipts: 1 }
+    return failure
   }
 }
 

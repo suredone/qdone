@@ -132,18 +132,20 @@ describe('serial command visibility', () => {
     expect(cleanup).not.toHaveBeenCalled()
   })
 
-  it('preserves an unsuccessful command outcome if renewal reports permanent loss', async () => {
-    const result = start()
+  it.each([true, false])('redacts failure after confirmed loss and respects disableLog %p', async disableLog => {
+    const result = start({ disableLog })
     await jest.advanceTimersByTimeAsync(15001)
     extension.reject(Object.assign(new Error('private'), { name: 'MessageNotInflight' }))
     await jest.advanceTimersByTimeAsync(1)
-    finish(new Error('failed'))
+    finish(new Error('private-error'), 'private-output', 'private-error')
     expect(await result).toEqual({ noJobs: 0, jobsSucceeded: 0, jobsFailed: 1, unsettledReceipts: 1 })
+    expect(log).toHaveBeenCalledTimes(disableLog ? 0 : 2)
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|original-receipt/)
     expect(deletes).toEqual([])
     expect(cleanup).not.toHaveBeenCalled()
   })
 
-  it.each([[43200, []], [43173, [7]]])('limits renewal by the original receive start (%i seconds earlier)', async (elapsed, expected) => {
+  it.each([[43200, []], [43143, [37]]])('limits renewal by the original receive start (%i seconds earlier)', async (elapsed, expected) => {
     const requestedAt = performance.now() - elapsed * 1000
     const result = worker.executeJob(job, 'work', 'https://queue.invalid/work', { killAfter: 360000 }, requestedAt)
     extension.resolve({})
@@ -178,9 +180,21 @@ describe('serial command visibility', () => {
     expect(cleanup).toHaveBeenCalledTimes(1)
   })
 
-  it('requests only positive whole seconds within the remaining command budget', async () => {
+  it('times the next renewal from dispatch even when the last response took 35 seconds', async () => {
+    const result = start()
+    await jest.advanceTimersByTimeAsync(50000)
+    expect(renewals).toHaveLength(1)
+    extension.resolve({})
+    await jest.advanceTimersByTimeAsync(1)
+    finish(null)
+    deletion.resolve({})
+    await result
+    expect(renewals.map(r => r.VisibilityTimeout)).toEqual([60, 120])
+  })
+
+  it.each([[30, []], [40, [24]]])('uses whole seconds and never shortens the initial visibility (killAfter %i)', async (killAfter, expected) => {
     const now = jest.spyOn(performance, 'now').mockReturnValue(0)
-    const result = start({ killAfter: 30 })
+    const result = start({ killAfter })
     extension.resolve({})
     now.mockReturnValue(15009)
     jest.setSystemTime(Date.now() + 9)
@@ -188,6 +202,6 @@ describe('serial command visibility', () => {
     finish(null)
     deletion.resolve({})
     await result
-    expect(renewals.map(r => r.VisibilityTimeout)).toEqual([14])
+    expect(renewals.map(r => r.VisibilityTimeout)).toEqual(expected)
   })
 })
