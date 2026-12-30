@@ -394,7 +394,7 @@ Queue test2 has been idle for the last 60 minutes.
 Queue test has been idle for the last 60 minutes.
 Queue test_failed has been idle for the last 60 minutes.
 Queue test2_failed has been idle for the last 60 minutes.
-Used 4 SQS and 28 CloudWatch API calls.
+Used 6 SQS and 28 CloudWatch API calls.
 
 $ cat idle-queues.txt
 test
@@ -412,12 +412,17 @@ Deleted test
 Deleted test_failed
 Deleted test2
 Deleted test2_failed
-Used 8 SQS and 28 CloudWatch API calls.
+Idle queue sets: 0 vetoed, 0 partial deletions.
+Used 16 SQS and 28 CloudWatch API calls.
 
 $ cat deleted-queues.txt
 test
 test2
 ```
+
+Before deleting any member of an idle set, QDone bypasses the cache and rechecks the failed, dead and main queues in that order. If membership changes, a count is nonzero or missing, or a read fails, it skips the whole set. An idle failed or dead queue whose parent was already absent is still eligible. Overlapping suffixes and sets that share a sibling are skipped during deletion. The list on stdout uses the parent name once per set.
+
+QDone reports vetoes and partial deletions on stderr. A failed deletion stops that set and fails the command after the other sets finish. Run discovery again to see which queues remain. The check is not atomic. [Queue counts can lag](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_GetQueueAttributes.html), and [a concurrent send may succeed during deletion and still be lost](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteQueue.html). Only use `--delete` where producers cannot race cleanup or the work is recoverable.
 
 Because of the higher cost of CloudWatch API calls, you may wish plan your deletion schedule accordingly. For example, at the time of this writing, running the above command (two idle queues, 28 CloudWatch calls) every 10 minutes would cost around $1.20/month. However, if most of the queues are actively used, the number of CloudWatch calls needed goes down. On one of my setups, there are around 60 queues with a dozen queues idle over a two-hour period, and this translates to about 200 CloudWatch API calls every 10 minutes or $8/month.
 

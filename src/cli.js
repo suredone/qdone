@@ -468,15 +468,15 @@ export async function idleQueues (argv, testHook) {
     { content: 'SQS API Call Complexity', raw: true, long: true },
     {
       content: [
-        { count: '1 + q + i', desc: 'q: number of queues in pattern\ni: number of idle queues' },
-        { context: 'with --delete options', count: '1 + q + 3i', desc: 'q: number of queues in pattern\ni: number of idle queues' }
+        { context: 'per set after discovery', count: 'up to 3', desc: 'One attribute check per member unless cached.' },
+        { context: 'extra with --delete', count: 'up to 6', desc: 'Three uncached checks and up to three deletes per idle set.' }
       ],
       long: true
     },
     { content: 'CloudWatch API Call Complexity', raw: true, long: true },
     {
       content: [
-        { count: 'min: 0 (if queue and fail queue have waiting messages)\nmax: 12q\nexpected (approximate observed): 0.5q + 12i', desc: 'q: number of queues in pattern\ni: number of idle queues' }
+        { count: 'up to 21 per set', desc: 'Up to seven metrics per existing member with no pending messages.' }
       ],
       long: true
     },
