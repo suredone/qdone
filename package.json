@@ -13,8 +13,8 @@
     "npm-shrinkwrap.json"
   ],
   "dependencies": {
-    "@aws-sdk/client-cloudwatch": "3.465.0",
-    "@aws-sdk/client-sqs": "3.465.0",
+    "@aws-sdk/client-cloudwatch": "3.1199.0",
+    "@aws-sdk/client-sqs": "3.1199.0",
     "@sentry/node": "^7.120.4",
     "@smithy/node-http-handler": "2.5.0",
     "chalk": "^4.1.2",
@@ -24,7 +24,7 @@
     "debug": "^4.4.3",
     "ioredis": "^5.9.3",
     "tree-kill": "^1.2.2",
-    "uuid": "^9.0.1"
+    "uuid": "^14.0.3"
   },
   "pnpm": {
     "overrides": {
