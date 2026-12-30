@@ -423,15 +423,16 @@ export async function worker (argv, testHook) {
       return delay(roundDelay).then(workLoop)
     }
 
+    const { jobsSucceeded: succeeded = 0, jobsFailed: failed = 0 } = result
+    jobCount += succeeded + failed
+    jobsFailed += failed
+    jobsSucceeded += succeeded
     if (result.paused) {
       if (shutdownRequested) return
       await new Promise(resolve => setTimeout(resolve, 300))
       return workLoop()
     }
-    const ranJob = (result.jobsSucceeded + result.jobsFailed) > 0
-    jobCount += result.jobsSucceeded + result.jobsFailed
-    jobsFailed += result.jobsFailed
-    jobsSucceeded += result.jobsSucceeded
+    const ranJob = succeeded + failed > 0
     // Draining continues to listen as long as there is work
     if (options.drain) {
       if (ranJob) return workLoop()

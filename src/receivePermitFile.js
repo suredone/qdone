@@ -30,7 +30,9 @@ export function filePermit (path) {
     try {
       const record = readGrant(path)
       if (record?.workerId !== workerId) {
-        if (sequence >= 0 && typeof record?.workerId === 'string') superseded = true
+        if (sequence >= 0 && typeof record?.workerId === 'string' && record.workerId &&
+          Number.isSafeInteger(record.sequence) && record.sequence >= 0 &&
+          Number.isSafeInteger(record.expiresAt) && typeof record.accepting === 'boolean') superseded = true
         return false
       }
       if (!Number.isSafeInteger(record.sequence) || record.sequence < 0 || record.sequence < sequence) return false

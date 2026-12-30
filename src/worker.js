@@ -260,6 +260,7 @@ export async function listen (queues, options) {
         }
       }
     }
+    if (!shutdownRequested && !mayReceive(opt, stopping)) stats.paused = true
     return stats
   }
 
@@ -308,6 +309,7 @@ export async function listen (queues, options) {
   }
 
   // Otherwise, let caller know
+  if (!shutdownRequested && !mayReceive(opt, stopping)) return { paused: true }
   return 'noQueues'
 }
 

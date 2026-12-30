@@ -46,6 +46,19 @@ describe('serial receive custody', () => {
     expect(send).toHaveBeenCalledTimes(2)
   })
 
+  it.each([true, false])('distinguishes a pause from an empty round during discovery or polling (activeOnly %p)', async activeOnly => {
+    let open = true
+    setSQSClient({
+      send: async command => {
+        if (command.constructor.name === 'GetQueueUrlCommand') return { QueueUrl: url }
+        open = false
+        return { Attributes: { ApproximateNumberOfMessages: '0', ApproximateNumberOfMessagesDelayed: '0', ApproximateNumberOfMessagesNotVisible: '0' } }
+      }
+    })
+    const options = { receivePermit: () => open, activeOnly }
+    expect(await worker.listen(['work'], options)).toMatchObject({ paused: true })
+  })
+
   it('refuses a misconfigured gate', async () => {
     setSQSClient({ send: async () => ({ QueueUrl: url }) })
     await expect(worker.listen(['work'], { receivePermit: false })).rejects.toThrow(/receivePermit/)
