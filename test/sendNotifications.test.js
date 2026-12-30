@@ -6,6 +6,7 @@ import Redis from 'ioredis-mock'
 import { enqueue, enqueueBatch, sendMessageBatch } from '../src/enqueue.js'
 import { getOptionsWithDefaults } from '../src/defaults.js'
 import { qrlCacheClear, qrlCacheSet } from '../src/qrlCache.js'
+import { notifySend } from '../src/sendNotifications.js'
 import { setSQSClient } from '../src/sqs.js'
 
 const url = 'mock://work'
@@ -71,7 +72,8 @@ test('partial responses wake only the accepted subset even when enqueue rejects'
 test('unknown, synthetic, invalid and rejected single responses never wake an idle queue', async () => {
   for (const result of [{}, { MessageId: ' ' }, { MessageId: 'duplicate' }, { MessageId: 'id', Code: 'error' }]) {
     send.mockResolvedValueOnce(result)
-    await enqueue('work', 'private-job', opt)
+    const attempt = enqueue('work', 'private-job', opt)
+    await expect(attempt).rejects.toMatchObject({ name: 'EnqueueAcceptanceError' })
   }
   send.mockRejectedValueOnce(new Error('unknown transport'))
   await expect(enqueue('work', 'private-job', opt)).rejects.toThrow()
@@ -90,7 +92,7 @@ test('batch omissions and malformed acknowledgments never create a positive hint
     {}
   ]) {
     send.mockResolvedValueOnce(result)
-    await sendMessageBatch(url, 'work', input, getOptionsWithDefaults(opt))
+    await expect(sendMessageBatch(url, 'work', input, getOptionsWithDefaults(opt))).rejects.toMatchObject({ protocolFailure: true })
   }
   expect(immediate).toEqual([])
   expect(delayed).toEqual([])
@@ -107,7 +109,7 @@ test('local duplicates produce no additional notification', async () => {
   expect(delayed).toEqual([])
 })
 
-test.each(['lookup', 'flush'])('opt-in %s failure waits for a started sibling and preserves original rejection', async stage => {
+test.each(['lookup', 'flush'])('opt-in %s failure waits for a started sibling and preserves first rejection phase', async stage => {
   if (stage === 'lookup') qrlCacheClear()
   let finish
   const pending = new Promise(resolve => { finish = resolve })
@@ -121,27 +123,42 @@ test.each(['lookup', 'flush'])('opt-in %s failure waits for a started sibling an
   expect(failure).toBeUndefined()
   finish(stage === 'lookup' ? { QueueUrl: 'mock://other' } : { Successful: [row('1')] })
   await operation
-  expect(failure).toBe(original)
+  expect(failure).toMatchObject({
+    name: 'EnqueueAcceptanceError',
+    failure: { phase: stage === 'lookup' ? 'queue-prepare' : 'sqs-send' }
+  })
   expect(immediate).toEqual(stage === 'lookup' ? [] : ['mock://other'])
 })
 
-test('unconfigured callers retain fail-fast behavior', async () => {
+test('unconfigured lookups stay fail-fast and started tail sends always settle for acceptance accounting', async () => {
   let finish
   const pending = new Promise(resolve => { finish = resolve })
   send.mockRejectedValueOnce(new Error('first failure')).mockReturnValueOnce(pending)
-  await expect(enqueueBatch([pair('work'), pair('other')], opt)).rejects.toThrow('first failure')
+  let failure
+  const operation = enqueueBatch([pair('work'), pair('other')], opt).catch(error => { failure = error })
+  await tick()
+  expect(failure).toBeUndefined()
   expect(immediate).toEqual([])
   finish({ Successful: [row('1')] })
-  await tick()
+  await operation
+  expect(failure.outcomes.map(row => row.status)).toEqual(['unknown', 'accepted'])
   expect(immediate).toEqual(['mock://other'])
+  qrlCacheClear()
+  const lookup = new Promise(resolve => { finish = resolve })
+  send.mockRejectedValueOnce(new Error('first lookup')).mockReturnValueOnce(lookup)
+  await expect(enqueueBatch([pair('work'), pair('other')], opt)).rejects.toMatchObject({ failure: { phase: 'queue-prepare' } })
+  finish({ QueueUrl: 'mock://other' })
+  await tick()
 })
 
 test('unreadable or conflicting broker metadata cannot turn observation into a retry', async () => {
   const result = { get MessageId () { throw new Error('bad metadata') } }
   send.mockResolvedValueOnce(result).mockResolvedValueOnce({ MessageId: 'id', $metadata: { httpStatusCode: 500 } })
-  const response = await enqueue('work', 'private-job', opt)
-  expect(response).toBe(result)
-  await enqueue('work', 'private-job', opt)
+  for (let i = 0; i < 2; i++) {
+    await expect(enqueue('work', 'private-job', opt)).rejects.toMatchObject({
+      name: 'EnqueueAcceptanceError', outcomes: [{ status: 'unknown', reason: 'response' }]
+    })
+  }
   expect(send).toHaveBeenCalledTimes(2)
   expect(immediate).toEqual([])
 })
@@ -152,8 +169,9 @@ test('ambiguous request IDs or invalid delays cannot be attributed to an accepte
     MessageBody: 'private-job',
     DelaySeconds: [0, 5, 901, -1, 2.5][i]
   }))
-  send.mockResolvedValue({ Successful: ['0', '1', '2', '3'].map(row) })
-  await sendMessageBatch(url, 'work', entries, getOptionsWithDefaults(opt))
+  notifySend({ QueueUrl: url, Entries: entries }, { Successful: ['0', '1', '2', '3'].map(row) })
+  await expect(sendMessageBatch(url, 'work', entries, getOptionsWithDefaults(opt))).rejects.toThrow('Invalid batch entry ID')
+  expect(send).not.toHaveBeenCalled()
   expect(immediate).toEqual([])
   expect(delayed).toEqual([])
 })
@@ -164,15 +182,15 @@ test.each([2, 10])('a %i-entry dedup failure drains sibling cache writes and kee
   const pending = new Promise(resolve => { release = resolve })
   const original = new Error('first cache error')
   let claims = 0
-  let expirations = 0
+  let completedClaims = 0
   class Cache {
-    async incr () {
+    async eval () {
       if (++claims === 1) throw original
       if (claims <= size) await pending
-      return 1
+      completedClaims++
+      return ['claimed']
     }
 
-    async expireat () { expirations++ }
     async quit () {}
   }
   try {
@@ -190,9 +208,9 @@ test.each([2, 10])('a %i-entry dedup failure drains sibling cache writes and kee
     expect(failure).toBeUndefined()
     release()
     await operation
-    expect(failure).toBe(original)
-    expect(expirations).toBe(pairs.length - 1)
-    expect(send).toHaveBeenCalledTimes(size === 10 ? 0 : 1)
+    expect(failure).toMatchObject({ name: 'EnqueueAcceptanceError', failure: { phase: 'cache-claim' } })
+    expect(completedClaims).toBe(pairs.length - 1)
+    expect(send).toHaveBeenCalledTimes(size === 10 ? 1 : 2)
   } finally {
     release()
     await resetCache()
