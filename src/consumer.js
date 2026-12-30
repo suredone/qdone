@@ -177,6 +177,7 @@ export async function processMessages (queues, callback, options) {
       reservedMessages = 0
       listeningQrls.delete(qrl)
     }
+    const wakeAtStart = queueManager.wakeIds.get(qrl)
     listeningQrls.add(qrl)
     const receiveController = new AbortController()
     receiveControllers.add(receiveController)
@@ -198,8 +199,9 @@ export async function processMessages (queues, callback, options) {
           }
           queueManager.updateIcehouse(qrl, false)
         } else {
-          // If we didn't get any, update the icehouse so we can back off
-          queueManager.updateIcehouse(qrl, true)
+          // A send may have woken the queue while this poll was already returning empty.
+          const currentWake = queueManager.wakeIds.get(qrl)
+          if (!currentWake || currentWake === wakeAtStart) queueManager.updateIcehouse(qrl, true)
         }
       }
     } catch (e) {

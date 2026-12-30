@@ -8,7 +8,7 @@ import { getOptionsWithDefaults } from './defaults.js'
 import { GetQueueAttributesCommand, DeleteQueueCommand, QueueDoesNotExist } from '@aws-sdk/client-sqs'
 import { GetMetricStatisticsCommand } from '@aws-sdk/client-cloudwatch'
 import { normalizeFailQueueName, normalizeDLQName, getQnameUrlPairs, fifoSuffix } from './qrlCache.js'
-import { getCache, setCache } from './cache.js'
+import { getCache, getCacheClient } from './cache.js'
 // const AWS = require('aws-sdk')
 
 import Debug from 'debug'
@@ -60,28 +60,78 @@ export async function _cheapIdleCheck (qname, qrl, opt) {
   }
 }
 
+// Keep idle discovery to one read. Only queues with pending timers need a
+// second command to atomically share a due wake across workers.
+const promoteWake = `
+local now = tonumber(redis.call('TIME')[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - 150)
+if redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now) > 0 then
+  redis.call('SETEX', KEYS[1], 30, '{"idle":false,"exists":true,"wakeId":"due-' .. now .. '"}')
+end
+if redis.call('ZCARD', KEYS[2]) == 0 then redis.call('DEL', KEYS[3]) end
+return redis.call('GET', KEYS[1])
+`
+
+const promotions = new Map()
+
+// A stalled optional promotion cannot hold up sibling queues or accumulate
+// another request on every pass. A late promotion still publishes its wake.
+async function promote (client, idle, schedule, marker, cached) {
+  if (!promotions.has(idle)) {
+    let timer
+    const attempt = client.eval(promoteWake, 3, idle, schedule, marker)
+      .catch(() => undefined)
+      .finally(() => promotions.delete(idle))
+    const timeout = new Promise(resolve => { timer = setTimeout(resolve, 100) })
+    promotions.set(idle, Promise.race([attempt, timeout]).finally(() => clearTimeout(timer)))
+  }
+  const value = await promotions.get(idle)
+  return value ?? cached
+}
+
+async function readActivity (key, qrl, opt) {
+  const client = getCacheClient(opt)
+  if (!opt.activeOnly || qrl.endsWith('.fifo') || !client.mget) return getCache(key, opt)
+  const idle = opt.cachePrefix + key
+  const schedule = '{' + idle + '}:due'
+  const marker = schedule + ':pending'
+  try {
+    const [cached, pending] = await client.mget(idle, marker)
+    const value = pending ? await promote(client, idle, schedule, marker, cached) : cached
+    return value ? JSON.parse(value) : undefined
+  } catch {
+    // A missing timer or unavailable script must not suppress ordinary discovery.
+    return getCache(key, opt)
+  }
+}
+
 /**
  * Gets queue attributes from the SQS api and assesses whether queue is idle
  * at this immediate moment.
  */
-export async function cheapIdleCheck (qname, qrl, opt) {
+export async function cheapIdleCheck (qname, qrl, opt, cacheOnly = false) {
   debug('cheapIdleCheck', qname, qrl)
   // Just call the API if we don't have a cache
   if (!opt.cacheUri) return _cheapIdleCheck(qname, qrl, opt)
 
   // Otherwise check cache
   const key = 'cheap-idle-check:' + qrl
-  const cacheResult = await getCache(key, opt)
+  const cacheResult = await readActivity(key, qrl, opt).catch(error => {
+    if (!cacheOnly) throw error
+    return undefined
+  })
   debug({ cacheResult })
   if (cacheResult) {
     debug({ action: 'return resolved' })
     return { result: cacheResult, SQS: 0 }
   } else {
+    if (cacheOnly) return { result: { idle: true }, SQS: 0 }
     // Cache miss, make call
     debug({ action: 'do real check' })
     const { result, SQS } = await _cheapIdleCheck(qname, qrl, opt)
     debug({ action: 'setCache', key, result })
-    const ok = await setCache(key, result, opt)
+    // A send may have published a wake while SQS was reporting stale attributes.
+    const ok = await getCacheClient(opt).set(opt.cachePrefix + key, JSON.stringify(result), 'EX', opt.cacheTtlSeconds, 'NX')
     debug({ action: 'return result of set cache', ok })
     return { result, SQS }
   }
