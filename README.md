@@ -523,6 +523,21 @@ deadline applies only to pending receives. Started jobs still drain normally.
 declined by policy. SQS may have accepted a receive even if the client stopped waiting. Such
 messages remain subject to visibility expiry and redelivery. Use idempotent handlers.
 
+### Serial command visibility
+
+The serial worker keeps renewing visibility during an orderly shutdown while the command runs.
+It cancels local maintenance when the child finishes. A request already sent may still take effect.
+Renewal uses whole seconds and accounts for the time since the receive request, with five seconds
+reserved at the [SQS visibility ceiling](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/best-practices-processing-messages-timely-manner.html).
+Use resumable operations for work that can exceed the broker's limit.
+
+If an active renewal reports `ReceiptHandleIsInvalid` or `MessageNotInflight`, the child continues.
+The worker reports `SERIAL_RECEIPT_LOST` unless logging is disabled. It skips delete and deduplication
+cleanup for a known stale receipt. A changed delivery identity also blocks cleanup. The serial API
+includes an `unsettledReceipts` count on these outcomes, separately from command successes and failures.
+A transient error alone does not prove permanent loss. Keep external effects idempotent and reconcile
+uncertain results before repeating them. The absence of an alert cannot prove exclusive ownership.
+
 ### Closing receive intake
 
 For a planned stop, set `drainPendingReceives: true` on the concurrent consumer
