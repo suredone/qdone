@@ -37,7 +37,8 @@ const visibilityRetryDelayMs = 10000
  */
 
 // A batch can return HTTP 200 and still omit, reject or contradict individual receipts.
-function deleteStatus (result, id) {
+function deleteStatus (result, { Id: id, ReceiptHandle: handle }) {
+  if (typeof id !== 'string' || !id.trim() || typeof handle !== 'string' || !handle.trim()) return 'unknown'
   const { Successful: successes = [], Failed: failures = [] } = result || {}
   if (!Array.isArray(successes) || !Array.isArray(failures)) return 'unknown'
   const accepted = successes.filter(row => row?.Id === id)
@@ -773,7 +774,7 @@ export class JobExecutor {
         } catch {
           // Reply loss is not proof of rejection. Do not replay the effect or clear its reservation.
         }
-        const outcomes = entries.map(entry => deleteStatus(result, entry.Id))
+        const outcomes = entries.map(entry => deleteStatus(result, entry))
         const confirmed = outcomes.filter(status => status === 'confirmed').length
         const rejected = outcomes.filter(status => status === 'rejected').length
         const unknown = entries.length - confirmed - rejected

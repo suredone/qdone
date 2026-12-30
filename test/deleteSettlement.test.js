@@ -1,8 +1,7 @@
 /* eslint-env jest */
 import { jest } from '@jest/globals'
 import { createHash } from 'node:crypto'
-import Redis from 'ioredis-mock'
-import { getCacheClient, resetCache, shutdownCache } from '../src/cache.js'
+import { resetCache, shutdownCache } from '../src/cache.js'
 import { getOptionsWithDefaults } from '../src/defaults.js'
 import { JobExecutor } from '../src/scheduler/jobExecutor.js'
 import { setSQSClient } from '../src/sqs.js'
@@ -15,6 +14,12 @@ const message = id => ({
 })
 const ack = Id => ({ Id: String(Id) })
 const rejected = Id => ({ ...ack(Id), Code: 'InternalError', SenderFault: false })
+// Both direct key removal and an atomic ownership check must use the requested key.
+class Redis {
+  del (key) { return removed(key) }
+  eval (script, count, key) { return removed(key) }
+  async quit () {}
+}
 const options = onDeleteResult => getOptionsWithDefaults({
   prefix: '', killAfter: 3600, disableLog: true, cacheUri: 'redis://synthetic.invalid', cachePrefix: 'test:', Redis, onDeleteResult
 })
@@ -32,11 +37,13 @@ const start = async (reply, count = 3, observer = jest.fn()) => {
     }
   })
   const opt = options(observer)
-  removed = jest.spyOn(getCacheClient(opt), 'del')
   executor = new JobExecutor(opt)
   await executor.executeJobs(Array.from({ length: count }, (_, i) => message(i)), async () => {}, 'work', 'mock://work')
 }
-beforeEach(resetCache)
+beforeEach(async () => {
+  await resetCache()
+  removed = jest.fn(async () => 1)
+})
 afterEach(async () => {
   clearTimeout(executor?.maintainVisibilityTimeout)
   jest.restoreAllMocks()
@@ -141,4 +148,15 @@ test('a cleanup failure drains every started sibling and still handles the next 
 
 test('invalid recorder is rejected before processing', () => {
   expect(() => options(true)).toThrow('onDeleteResult')
+})
+
+test('a missing request ID cannot match a missing reply ID', async () => {
+  const reports = []
+  setSQSClient({ send: async () => ({ Successful: [{}] }) })
+  executor = new JobExecutor(options(outcome => reports.push(outcome)))
+  await executor.executeJobs([{ ...message(1), MessageId: undefined }], async () => {}, 'work', 'mock://work')
+  await executor.shutdown()
+  expect(reports[0].status).toBe('unknown')
+  expect(removed).not.toHaveBeenCalled()
+  expect(executor.shutdownStatus()).toMatchObject({ confirmedDeletes: 0, unknownDeletes: 1 })
 })

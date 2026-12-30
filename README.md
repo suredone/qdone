@@ -414,7 +414,8 @@ conceal success on an earlier attempt. Even a confirmed delete only describes th
 The handler runs after the SQS response and cannot veto a delete. Bound its latency and resolve only after
 recording the outcome. Handler failure is reported at shutdown without retrying any business operation.
 
-`getShutdownStatus()` includes `pendingDeletes` through settlement and cleanup, plus cumulative
+Use one `processMessages` call with a queue list per process. With multiple calls,
+`getShutdownStatus()` reports only the last executor. Its fields include `pendingDeletes` through settlement and cleanup, plus cumulative
 `confirmedDeletes`, `rejectedDeletes`, `unknownDeletes` and `deleteHandoffFailures`. Count pending
 deletes separately from tracked jobs, which can leave the indexes while another pass still awaits a reply.
 A drained worker can have historical rejected or unknown deletes. Inspect those outcomes separately.
