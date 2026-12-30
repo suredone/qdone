@@ -46,7 +46,8 @@ export async function _cheapIdleCheck (qname, qrl, opt) {
     const result = data.Attributes
     result.queue = qname.slice(opt.prefix.length)
     // We are idle if all the messages attributes are zero
-    result.idle = attributeNames.filter(k => result[k] === '0').length === attributeNames.length
+    const status = data.$metadata?.httpStatusCode
+    result.idle = (status === undefined || status === 200) && attributeNames.every(k => result[k] === '0')
     result.exists = true
     debug({ result, SQS: 1 })
     return { result, SQS: 1 }
@@ -239,7 +240,7 @@ export async function deleteQueue (qname, qrl, opt) {
 /**
  * Treat a queue and its failed and dead queues as a unit, including orphaned siblings.
  */
-export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, partial: 0 }) {
+export async function processQueueSet (qname, qrl, opt, batch = { vetoed: 0, partial: 0 }) {
   const normalize = { ...opt, fifo: qname.endsWith('.fifo') }
   const urlOptions = { ...normalize, prefix: '' }
   const members = [
@@ -248,6 +249,14 @@ export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, pa
     { name: normalizeDLQName(qname, normalize), url: normalizeDLQName(qrl, urlOptions) }
   ]
   const apiCalls = { SQS: 0, CloudWatch: 0 }
+  // A sibling cannot also be a parent in another parallel set.
+  if (opt.delete && (
+    opt.failSuffix.endsWith(opt.dlqSuffix) || opt.dlqSuffix.endsWith(opt.failSuffix) ||
+    stripSuffixes(qname, opt) !== qname || members.slice(1).some(m => batch.parents?.has(m.name))
+  )) {
+    batch.vetoed++
+    return { queue: qname, idle: false, apiCalls }
+  }
   for (const member of members) {
     const check = await checkIdle(member.name, member.url, opt)
     member.exists = check.exists
@@ -272,7 +281,7 @@ export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, pa
     } catch (error) {
       debug('idle recheck failed', error)
     }
-    counts.vetoed++
+    batch.vetoed++
     return { ...result, idle: false }
   }
 
@@ -284,7 +293,7 @@ export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, pa
       deleted++
     }
   } catch (error) {
-    if (deleted) counts.partial++
+    if (deleted) batch.partial++
     throw error
   }
   return result
@@ -294,8 +303,10 @@ export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, pa
 // Strips failed and dlq suffix from a queue name or URL
 //
 export function stripSuffixes (queueName, opt) {
-  const suffixFinder = new RegExp(`(${opt.dlqSuffix}|${opt.failSuffix}){1}(|${fifoSuffix})$`)
-  return queueName.replace(suffixFinder, '$2')
+  const extension = queueName.endsWith(fifoSuffix) ? fifoSuffix : ''
+  const base = queueName.slice(0, queueName.length - extension.length)
+  const suffix = [opt.dlqSuffix, opt.failSuffix].find(s => base.endsWith(s))
+  return suffix ? base.slice(0, -suffix.length) + extension : queueName
 }
 
 //
@@ -335,12 +346,12 @@ export async function idleQueues (queues, options) {
       console.error()
     }
     // Finish independent sets before reporting totals, even when one delete failed.
-    const counts = { vetoed: 0, partial: 0 }
-    const pending = filteredEntries.map(e => processQueueSet(e.qname, e.qrl, opt, counts))
+    const batch = { parents: queueNames, vetoed: 0, partial: 0 }
+    const pending = filteredEntries.map(e => processQueueSet(e.qname, e.qrl, opt, batch))
     if (!opt.delete) return Promise.all(pending)
     const sets = await Promise.allSettled(pending)
-    if (opt.verbose || counts.vetoed || counts.partial) {
-      console.error('Idle queue sets: ' + counts.vetoed + ' vetoed, ' + counts.partial + ' partial deletions.')
+    if (opt.verbose || batch.vetoed || batch.partial) {
+      console.error('Idle queue sets: ' + batch.vetoed + ' vetoed, ' + batch.partial + ' partial deletions.')
     }
     const failure = sets.find(set => set.status === 'rejected')
     if (failure) throw failure.reason

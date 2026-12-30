@@ -420,7 +420,7 @@ test
 test2
 ```
 
-Before deleting any member of an idle set, QDone bypasses the cache and rechecks the failed, dead and main queues in that order. If membership changes, a count is nonzero or missing, or a read fails, it skips the whole set. An idle failed or dead queue whose parent was already absent is still eligible. The list on stdout uses the parent name once per set.
+Before deleting any member of an idle set, QDone bypasses the cache and rechecks the failed, dead and main queues in that order. If membership changes, a count is nonzero or missing, or a read fails, it skips the whole set. An idle failed or dead queue whose parent was already absent is still eligible. Overlapping suffixes and sets that share a sibling are skipped during deletion. The list on stdout uses the parent name once per set.
 
 QDone reports vetoes and partial deletions on stderr. A failed deletion stops that set and fails the command after the other sets finish. Run discovery again to see which queues remain. The check is not atomic. [Queue counts can lag](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_GetQueueAttributes.html), and [a concurrent send may succeed during deletion and still be lost](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteQueue.html). Only use `--delete` where producers cannot race cleanup or the work is recoverable.
 

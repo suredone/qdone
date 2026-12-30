@@ -25,7 +25,7 @@ afterEach(async () => {
   await resetCache()
 })
 
-function transport ({ listed = ['jobs'], onRead = () => attributes, onDelete = () => {} } = {}) {
+function transport ({ listed = ['jobs'], onRead = () => attributes, onDelete = () => {}, status = () => 200 } = {}) {
   const reads = []
   const deletes = []
   const metrics = []
@@ -47,7 +47,7 @@ function transport ({ listed = ['jobs'], onRead = () => attributes, onDelete = (
         reads.push(QueueUrl)
         const data = await onRead(name, reads.filter(u => u === QueueUrl).length)
         if (data === null) throw new QueueDoesNotExist({})
-        return { Attributes: data && { ...data } }
+        return { Attributes: data && { ...data }, $metadata: { httpStatusCode: status(reads.length) } }
       }
       expect(command).toBeInstanceOf(DeleteQueueCommand)
       deletes.push(QueueUrl)
@@ -172,4 +172,29 @@ test('an initial delete error rejects without claiming partial success', async (
   await expect(idleQueues(['jobs*'], options)).rejects.toBe(failure)
   expect(deletes).toEqual([base + 'app_jobs'])
   expect(stderr).not.toHaveBeenCalled()
+})
+
+test('only a literal FIFO extension can follow the sibling suffix', async () => {
+  const { deletes } = transport({ listed: ['jobs_failedXfifo'] })
+  await idleQueues(['jobs*'], options)
+  expect(deletes).toEqual(['', '_failed', '_dead'].map(s => base + 'app_jobs_failedXfifo' + s))
+})
+
+test('overlapping sets and colliding suffixes cannot target the same queue twice', async () => {
+  const { deletes } = transport({ listed: ['jobs', 'jobs_failed_failed', 'other'] })
+  await idleQueues(['*'], options)
+  expect(deletes).toEqual(['', '_failed', '_dead'].map(s => base + 'app_other' + s))
+  expect(stderr).toHaveBeenCalledWith(expect.stringContaining('2 vetoed'))
+  const invalid = transport()
+  await idleQueues(['*'], { ...options, failSuffix: '_dead' })
+  expect(invalid.deletes).toEqual([])
+  expect(stderr).toHaveBeenCalledWith(expect.stringContaining('1 vetoed'))
+})
+
+test('explicit non-success response metadata vetoes a zero-count recheck', async () => {
+  const { deletes } = transport({ status: n => n === 6 ? 503 : 200 })
+  const [result] = await idleQueues(['*'], options)
+  expect(result.idle).toBe(false)
+  expect(deletes).toEqual([])
+  expect(stderr).toHaveBeenCalledWith(expect.stringContaining('1 vetoed'))
 })
