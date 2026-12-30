@@ -39,11 +39,14 @@ const visibilityRetryDelayMs = 10000
 // A batch can return HTTP 200 and still omit, reject or contradict individual receipts.
 function deleteStatus (result, { Id: id, ReceiptHandle: handle }) {
   if (typeof id !== 'string' || !id.trim() || typeof handle !== 'string' || !handle.trim()) return 'unknown'
+  const status = result?.$metadata?.httpStatusCode
+  if (status !== undefined && status !== 200) return 'unknown'
   const { Successful: successes = [], Failed: failures = [] } = result || {}
   if (!Array.isArray(successes) || !Array.isArray(failures)) return 'unknown'
   const accepted = successes.filter(row => row?.Id === id)
   const rejected = failures.filter(row => row?.Id === id)
-  if (accepted.length === 1 && !rejected.length) return 'confirmed'
+  if (accepted.length === 1 && !rejected.length &&
+    accepted[0].Code === undefined && accepted[0].SenderFault === undefined) return 'confirmed'
   if (!accepted.length && rejected.length === 1 && typeof rejected[0].Code === 'string' &&
     rejected[0].Code.trim() && (result.$metadata?.attempts ?? 1) === 1) return 'rejected'
   return 'unknown'

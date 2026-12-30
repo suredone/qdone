@@ -345,7 +345,8 @@ no error is returned. The legacy `worker` implementation is unchanged.
 
 ### Committed FIFO predecessors
 
-For dedicated concurrent `processMessages()` FIFO consumers, pass an async
+For dedicated concurrent `processMessages()` FIFO consumers, set `fifo: true`
+so explicit queue names keep the `.fifo` suffix. Also pass an async
 `strictFifo({ queueName, messageId, messageGroupId, payload })` function. This
 is an application contract. The application must atomically check the current
 worker generation and committed predecessors, and reserve the operation before

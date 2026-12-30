@@ -54,6 +54,8 @@ test.each([
   ['partial', { Successful: [ack(1)], Failed: [rejected(0)] }, ['rejected', 'confirmed', 'unknown']],
   ['conflict', { Successful: [ack(0), ack(1), ack(1), ack(9)], Failed: [rejected(0), rejected(2)] }, ['unknown', 'unknown', 'rejected']],
   ['malformed', { Successful: [null, ack(1)], Failed: [ack(0), rejected(2), rejected(2)] }, ['unknown', 'confirmed', 'unknown']],
+  ['contradictory success', { Successful: [rejected(0), ack(1), { ...ack(2), SenderFault: false }] }, ['unknown', 'confirmed', 'unknown']],
+  ['unsuccessful transport', { Successful: [ack(0)], Failed: [rejected(1)], $metadata: { httpStatusCode: 503 } }, ['unknown', 'unknown', 'unknown']],
   ['invalid array', { Successful: [ack(0)], Failed: {} }, ['unknown', 'unknown', 'unknown']],
   ['SDK retries', { Successful: [ack(1)], Failed: [rejected(2)], $metadata: { attempts: 2 } }, ['unknown', 'confirmed', 'unknown']],
   ['empty reply', undefined, ['unknown', 'unknown', 'unknown']]
