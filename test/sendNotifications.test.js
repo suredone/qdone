@@ -6,6 +6,7 @@ import Redis from 'ioredis-mock'
 import { enqueue, enqueueBatch, sendMessageBatch } from '../src/enqueue.js'
 import { getOptionsWithDefaults } from '../src/defaults.js'
 import { qrlCacheClear, qrlCacheSet } from '../src/qrlCache.js'
+import { notifySend } from '../src/sendNotifications.js'
 import { setSQSClient } from '../src/sqs.js'
 
 const url = 'mock://work'
@@ -72,8 +73,7 @@ test('unknown, synthetic, invalid and rejected single responses never wake an id
   for (const result of [{}, { MessageId: ' ' }, { MessageId: 'duplicate' }, { MessageId: 'id', Code: 'error' }]) {
     send.mockResolvedValueOnce(result)
     const attempt = enqueue('work', 'private-job', opt)
-    if (result.Code) await attempt
-    else await expect(attempt).rejects.toMatchObject({ name: 'EnqueueAcceptanceError' })
+    await expect(attempt).rejects.toMatchObject({ name: 'EnqueueAcceptanceError' })
   }
   send.mockRejectedValueOnce(new Error('unknown transport'))
   await expect(enqueue('work', 'private-job', opt)).rejects.toThrow()
@@ -92,7 +92,7 @@ test('batch omissions and malformed acknowledgments never create a positive hint
     {}
   ]) {
     send.mockResolvedValueOnce(result)
-    await sendMessageBatch(url, 'work', input, getOptionsWithDefaults(opt))
+    await expect(sendMessageBatch(url, 'work', input, getOptionsWithDefaults(opt))).rejects.toMatchObject({ protocolFailure: true })
   }
   expect(immediate).toEqual([])
   expect(delayed).toEqual([])
@@ -154,8 +154,11 @@ test('unconfigured lookups stay fail-fast and started tail sends always settle f
 test('unreadable or conflicting broker metadata cannot turn observation into a retry', async () => {
   const result = { get MessageId () { throw new Error('bad metadata') } }
   send.mockResolvedValueOnce(result).mockResolvedValueOnce({ MessageId: 'id', $metadata: { httpStatusCode: 500 } })
-  await expect(enqueue('work', 'private-job', opt)).rejects.toThrow('bad metadata')
-  await enqueue('work', 'private-job', opt)
+  for (let i = 0; i < 2; i++) {
+    await expect(enqueue('work', 'private-job', opt)).rejects.toMatchObject({
+      name: 'EnqueueAcceptanceError', outcomes: [{ status: 'unknown', reason: 'response' }]
+    })
+  }
   expect(send).toHaveBeenCalledTimes(2)
   expect(immediate).toEqual([])
 })
@@ -166,8 +169,9 @@ test('ambiguous request IDs or invalid delays cannot be attributed to an accepte
     MessageBody: 'private-job',
     DelaySeconds: [0, 5, 901, -1, 2.5][i]
   }))
-  send.mockResolvedValue({ Successful: ['0', '1', '2', '3'].map(row) })
-  await sendMessageBatch(url, 'work', entries, getOptionsWithDefaults(opt))
+  notifySend({ QueueUrl: url, Entries: entries }, { Successful: ['0', '1', '2', '3'].map(row) })
+  await expect(sendMessageBatch(url, 'work', entries, getOptionsWithDefaults(opt))).rejects.toThrow('Invalid batch entry ID')
+  expect(send).not.toHaveBeenCalled()
   expect(immediate).toEqual([])
   expect(delayed).toEqual([])
 })

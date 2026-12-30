@@ -16,7 +16,6 @@ const debug = Debug('qdone:dedup')
  * @returns {String} the cache key
  */
 export function getDeduplicationId (dedupContent, opt) {
-  debug({ getDeduplicationId: { dedupContent } })
   // Don't transmit long keys to redis
   dedupContent = dedupContent.trim().replace(/[^a-zA-Z0-9!"#$%&'()*+,-./:;<=>?@[\\\]^_`{|}~]/g, '_')
   const max = 128
@@ -35,7 +34,6 @@ export function getDeduplicationId (dedupContent, opt) {
  */
 export function getCacheKey (dedupId, opt) {
   const cacheKey = opt.cachePrefix + 'dedup:' + dedupId
-  debug({ getCacheKey: { cacheKey } })
   return cacheKey
 }
 
@@ -119,7 +117,7 @@ export async function statMaintenance (opt) {
   // Grab a batch of expired keys
   debug({ statMaintenance: { aboutToGo: true, expirationSet } })
   const expiredStats = await client.zrange(expirationSet, '-inf', now, 'BYSCORE')
-  debug({ statMaintenance: { expiredStats } })
+  debug({ statMaintenance: { expired: expiredStats.length } })
 
   // And remove them from indexes, main storage
   if (expiredStats.length) {
@@ -198,6 +196,7 @@ export async function pendingDedupTTL (message, opt) {
 }
 
 export async function confirmDedup (message, messageId, opt) {
+  if (!opt.externalDedup || opt.dedupProtocol !== 'owner-v1') return
   const owner = messageOwner(message)
   if (owner) {
     return confirmOwner(getCacheClient(opt), getCacheKey(messageDedupId(message), opt), owner, messageId)
@@ -205,6 +204,7 @@ export async function confirmDedup (message, messageId, opt) {
 }
 
 export async function releasePendingDedup (message, opt) {
+  if (!opt.externalDedup || opt.dedupProtocol !== 'owner-v1') return
   const owner = messageOwner(message)
   if (owner) {
     return releaseOwner(getCacheClient(opt), getCacheKey(messageDedupId(message), opt), owner, true)

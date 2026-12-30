@@ -34,7 +34,6 @@ import {
 } from './dedup.js'
 import { getOptionsWithDefaults, validateMessageOptions } from './defaults.js'
 import { ExponentialBackoff } from './exponentialBackoff.js'
-import { redactCacheUri } from './sentry.js'
 
 const debug = Debug('qdone:enqueue')
 
@@ -301,7 +300,7 @@ async function sendPrepared (queue, params, opt, Command, custody) {
     custody.uncertain = true
     const Entries = await settleBatch(params.Entries, data, opt, custody.ledger, canRetry)
     custody.uncertain = false
-    if (!Entries.length) return
+    if (!Entries.length) return attempt === 1 ? data : undefined
     params = { ...params, Entries }
   }
 }
@@ -395,20 +394,47 @@ export async function sendMessage (qrl, queue, command, opt, messageOptions) {
       : await rejected(params, custody.started ? 'broker-request' : 'not-sent', opt)
     throw fail(outcome, failureContext('sqs-send', error))
   }
-  if (!hasMessageId(data?.MessageId)) throw fail({ status: 'unknown', reason: 'response' })
-  const outcome = await accepted(params, data.MessageId, opt)
+  let messageId
+  try {
+    if (successfulResponse(data) && data?.Code === undefined && data?.SenderFault === undefined) messageId = data?.MessageId
+  } catch {
+    // An unreadable response cannot authorize a retry or release.
+  }
+  if (!hasMessageId(messageId)) throw fail({ status: 'unknown', reason: 'response' })
+  const outcome = await accepted(params, messageId, opt)
   if (outcome.DeduplicationConfirmation) return { ...data, DeduplicationConfirmation: outcome.DeduplicationConfirmation }
   return data
 }
 
-// Transport retries use exactly the prepared entries, including through queue recreation.
-export async function sendMessageBatch (qrl, queue, messages, opt, custody = { started: false, uncertain: false }) {
-  return sendPrepared(queue, { Entries: messages, QueueUrl: qrl }, opt, SendMessageBatchCommand, custody)
+// Deep imports can submit prepared entries directly. They still need the same reservation gate.
+export async function sendMessageBatch (qrl, queue, messages, opt) {
+  const ids = new Set()
+  const batch = messages.map(message => {
+    if (typeof message.Id !== 'string' || !message.Id.trim() || ids.has(message.Id)) throw new Error('Invalid batch entry ID')
+    ids.add(message.Id)
+    if (message.MessageAttributes?.QdoneDeduplicationOwner !== undefined) throw new Error('Reserved deduplication owner')
+    if (!opt.externalDedup) return message
+    if (!messageDedupId(message)) throw new Error('Missing deduplication ID')
+    // A caller can reuse a prepared message while the previous request is still in flight.
+    const attributes = message.MessageAttributes
+    return { ...message, MessageAttributes: { ...attributes, QdoneDeduplicationId: { ...attributes.QdoneDeduplicationId } } }
+  })
+  const ledger = createLedger([...ids])
+  ledger.resultOrder.push(...ids)
+  const response = await flushBatch(qrl, queue, batch, opt, ledger)
+  const { results } = finalize(ledger)
+  return response ?? { Successful: results, Failed: [] }
+}
+
+function successfulResponse (data) {
+  const status = data?.$metadata?.httpStatusCode
+  return status === undefined || status === 200
 }
 
 function correlate (messages, data) {
   const expected = new Set(messages.map(message => message.Id))
   const rows = new Map()
+  if (!successfulResponse(data)) return { rows, invalid: true }
   let invalid = !data || typeof data !== 'object'
   for (const [name, success] of [['Successful', true], ['Failed', false]]) {
     const values = data?.[name]
@@ -488,7 +514,7 @@ async function claimAfter (previous, message, opt, deadline) {
 
 async function prepareBatch (batch, opt, ledger, deadline) {
   // Numeric reservations cannot be rolled back. Defer only same-group legacy FIFO followers.
-  const tails = opt.fifo && opt.externalDedup && opt.dedupProtocol === 'legacy' ? new Map() : null
+  const tails = opt.fifo && opt.externalDedup && opt.dedupProtocol !== 'owner-v1' ? new Map() : null
   const ready = await awaitStarted(batch.map(async message => {
     if (opt.externalDedup && opt.dedupProtocol === 'owner-v1') {
       const dedupId = messageDedupId(message)
@@ -516,14 +542,15 @@ async function flushBatch (qrl, queue, batch, opt, ledger) {
   if (!messages.length) return
   // Numeric reservations have no owner to release. Finish an already claimed legacy batch even
   // when a peer fails, otherwise its untouched keys suppress retries until expiry.
-  if (ledger.failed && !(opt.externalDedup && opt.dedupProtocol === 'legacy')) {
+  if (ledger.failed && !(opt.externalDedup && opt.dedupProtocol !== 'owner-v1')) {
     await Promise.allSettled(messages.map(message => releasePendingDedup(message, opt)))
     return
   }
 
   const custody = { started: false, uncertain: false, deadline, ledger, excluded: new Set() }
+  let response
   try {
-    await sendMessageBatch(qrl, queue, messages, opt, custody)
+    response = await sendPrepared(queue, { Entries: messages, QueueUrl: qrl }, opt, SendMessageBatchCommand, custody)
   } catch (error) {
     recordFailure(ledger, 'sqs-send', error)
   }
@@ -538,6 +565,7 @@ async function flushBatch (qrl, queue, batch, opt, ledger) {
       : await rejected(message, reason, opt)
     complete(ledger, message, outcome)
   }), ledger, 'entry-settle')
+  if (!opt.externalDedup) return response
 }
 
 function retrySubset (messages, rows, opt) {
@@ -558,9 +586,7 @@ function retrySubset (messages, rows, opt) {
 async function settleBatch (messages, data, opt, ledger, canRetry) {
   const { rows, invalid } = correlate(messages, data)
   if (invalid) ledger.protocolFailure = true
-  const metadata = data?.$metadata
-  const definite = !invalid && metadata?.attempts === 1 &&
-    (metadata.httpStatusCode === undefined || metadata.httpStatusCode === 200)
+  const definite = !invalid && data?.$metadata?.attempts === 1
   const retry = canRetry && definite ? retrySubset(messages, rows, opt) : []
   if (invalid || messages.some(message => !rows.get(message.Id).success && !retry.includes(message))) ledger.failed = true
   const request = ++ledger.requestCount
@@ -640,10 +666,10 @@ export async function addMessage (qrl, queue, command, messageIndex, opt, sendBu
 }
 
 export async function enqueue (queue, command, options) {
-  debug('enqueue(', { queue, command }, ')')
+  debug('enqueue')
   const opt = getOptionsWithDefaults(options)
   if (opt.sentryDsn) {
-    setExtra({ qdoneOperation: 'enqueue', args: { queue, command, opt: redactCacheUri(opt) } })
+    setExtra('qdoneOperation', 'enqueue')
   }
   const qrl = await getOrCreateQueue(queue, opt)
   return sendMessage(qrl, queue, command, opt)
@@ -652,7 +678,7 @@ export async function enqueue (queue, command, options) {
 export async function enqueueBatch (pairs, options) {
   const opt = getOptionsWithDefaults(options)
   if (opt.sentryDsn) {
-    setExtra({ qdoneOperation: 'enqueueBatch', args: { pairs, opt: redactCacheUri(opt) } })
+    setExtra('qdoneOperation', 'enqueueBatch')
   }
   const ledger = createLedger(pairs.map((pair, index) => String(index)))
   const sendBuffer = {}

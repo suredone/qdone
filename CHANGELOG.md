@@ -1,5 +1,20 @@
 # Changelog
 
+v2.5.0 (December 2026)
+-----------------------
+
+- Batch producers retain per-input outcomes and retry only explicit server rejections
+  within the send budget. A recovered subset keeps its original entry IDs. Incomplete
+  or contradictory replies reject without replaying accepted entries.
+- External deduplication still creates numeric reservations by default. These can
+  suppress work without proving broker acceptance. They cannot authorize automatic
+  retries, including after throttling. Review the expiry and recovery policy before
+  adopting. The optional owner protocol requires compatible producers and workers
+  across the entire namespace. See the rollout and rollback guidance in the README.
+- Idle queue cleanup rechecks the full queue family and pending work before deletion.
+  A concurrent send can still race deletion. Mixed wildcard discovery now excludes
+  failed FIFO queues unless requested.
+
 v2.4.1 (December 2026)
 -----------------------
 

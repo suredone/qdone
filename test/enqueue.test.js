@@ -659,10 +659,10 @@ describe('sendMessageBatch', () => {
     setSQSClient(sqsMock)
     sqsMock
       .on(SendMessageBatchCommand, { QueueUrl: qrl })
-      .resolves({ MD5OfMessageBody: md5, MessageId: messageId, Id: '1' })
+      .resolves({ Successful: messages.map(({ Id }) => ({ MD5OfMessageBody: md5, MessageId: messageId, Id })) })
     await expect(
       sendMessageBatch(qrl, qname, messages, opt)
-    ).resolves.toEqual({ MD5OfMessageBody: md5, MessageId: messageId, Id: '1' })
+    ).resolves.toEqual({ Successful: messages.map(({ Id }) => ({ MD5OfMessageBody: md5, MessageId: messageId, Id })) })
     expect(sqsMock)
       .toHaveReceivedNthSpecificCommandWith(
         1,
@@ -681,18 +681,18 @@ describe('sendMessageBatch', () => {
     const messageId = '1e0632f4-b9e8-4f5c-a8e2-3529af1a56d6'
     const md5 = 'foobar'
     const messages = [
-      formatMessage(cmd, null, opt),
-      formatMessage(cmd, null, opt)
+      formatMessage(cmd, 0, opt),
+      formatMessage(cmd, 1, opt)
     ]
     messages[0].DelaySeconds = options.delay
     messages[1].DelaySeconds = options.delay
     setSQSClient(sqsMock)
     sqsMock
       .on(SendMessageBatchCommand, { QueueUrl: qrl })
-      .resolves({ MD5OfMessageBody: md5, MessageId: messageId, Id: '1' })
+      .resolves({ Successful: messages.map(({ Id }) => ({ MD5OfMessageBody: md5, MessageId: messageId, Id })) })
     await expect(
       sendMessageBatch(qrl, qname, messages, options)
-    ).resolves.toEqual({ MD5OfMessageBody: md5, MessageId: messageId, Id: '1' })
+    ).resolves.toEqual({ Successful: messages.map(({ Id }) => ({ MD5OfMessageBody: md5, MessageId: messageId, Id })) })
     expect(sqsMock)
       .toHaveReceivedNthSpecificCommandWith(
         1,
@@ -717,23 +717,23 @@ describe('sendMessageBatch', () => {
     const sqsMock = mockClient(client)
     const md5 = 'foobar'
     const messages = [
-      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, null, opt)),
-      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, null, opt))
+      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, 0, opt)),
+      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, 1, opt))
     ]
     setSQSClient(sqsMock)
     sqsMock
       .on(SendMessageBatchCommand, { QueueUrl: qrl })
       .resolves({
-        Succeeded: [
-          { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId },
+        Successful: [
+          { MD5OfMessageBody: md5, MessageId: messageId, Id: '0', MessageGroupId: groupId },
           { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId }
         ]
       })
     await expect(
       sendMessageBatch(qrl, qname, messages, options)
     ).resolves.toEqual({
-      Succeeded: [
-        { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId },
+      Successful: [
+        { MD5OfMessageBody: md5, MessageId: messageId, Id: '0', MessageGroupId: groupId },
         { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId }
       ]
     })
@@ -761,22 +761,22 @@ describe('sendMessageBatch', () => {
     const md5 = 'foobar'
     const messages = [
       Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, 0, opt)),
-      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, 0, opt))
+      Object.assign({ MessageDeduplicationId: messageId, MessageGroupId: groupId }, formatMessage(cmd, 1, opt))
     ]
     setSQSClient(sqsMock)
     sqsMock
       .on(SendMessageBatchCommand, { QueueUrl: qrl })
       .resolves({
-        Succeeded: [
-          { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId },
+        Successful: [
+          { MD5OfMessageBody: md5, MessageId: messageId, Id: '0', MessageGroupId: groupId },
           { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId }
         ]
       })
     await expect(
       sendMessageBatch(qrl, qname, messages, options)
     ).resolves.toEqual({
-      Succeeded: [
-        { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId },
+      Successful: [
+        { MD5OfMessageBody: md5, MessageId: messageId, Id: '0', MessageGroupId: groupId },
         { MD5OfMessageBody: md5, MessageId: messageId, Id: '1', MessageGroupId: groupId }
       ]
     })
@@ -811,7 +811,7 @@ describe('sendMessageBatch', () => {
 
     await expect(
       sendMessageBatch(qrl, qname, messages, opt)
-    ).rejects.toThrow(QueueDoesNotExist)
+    ).rejects.toMatchObject({ name: 'EnqueueAcceptanceError', failure: { phase: 'sqs-send', code: 'QueueDoesNotExist' } })
 
     // Verify cache invalidation triggered queue recreation
     expect(sqsMock).toHaveReceivedCommandTimes(SendMessageBatchCommand, 1)

@@ -3,6 +3,8 @@ import { inspect } from 'node:util'
 import { RequestThrottled } from '@aws-sdk/client-sqs'
 import Redis from 'ioredis-mock'
 import { enqueue, enqueueBatch, EnqueueAcceptanceError } from '../index.js'
+import { formatMessage, sendMessageBatch } from '../src/enqueue.js'
+import { getOptionsWithDefaults } from '../src/defaults.js'
 import { resetCache } from '../src/cache.js'
 import { getCacheKey, getDeduplicationId } from '../src/dedup.js'
 import { ExponentialBackoff } from '../src/exponentialBackoff.js'
@@ -182,4 +184,118 @@ test('a previously stored legacy sentinel cannot certify acceptance', async () =
   const error = await enqueueBatch(jobs('sentinel'), opt).catch(e => e)
   expect(statuses(error)).toEqual(['unknown'])
   expect(send).not.toHaveBeenCalled()
+})
+
+test.each([202, 503])('HTTP %i cannot confirm a batch or single message', async httpStatusCode => {
+  const $metadata = { attempts: 1, httpStatusCode }
+  send.mockResolvedValueOnce({ Successful: [{ Id: '0', MessageId: 'positive' }], $metadata })
+  const error = await enqueueBatch(jobs('first'), opt).catch(e => e)
+  expect(statuses(error)).toEqual(['unknown'])
+  expect(error.protocolFailure).toBe(true)
+  expect(await redis.get(key('first'))).toMatch(/:pending:$/)
+  send.mockResolvedValueOnce({ MessageId: 'positive', $metadata })
+  expect(statuses(await enqueue('jobs', 'second', opt).catch(e => e))).toEqual(['unknown'])
+  expect(await redis.get(key('second'))).toMatch(/:pending:$/)
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(delay).not.toHaveBeenCalled()
+})
+
+test.each([{ Code: 'failure' }, { SenderFault: false }])('a contradictory single success remains unknown (%j)', async extra => {
+  send.mockResolvedValueOnce({ MessageId: 'positive', ...extra })
+  expect(statuses(await enqueue('jobs', 'single', opt).catch(e => e))).toEqual(['unknown'])
+  expect(await redis.get(key('single'))).toMatch(/:pending:$/)
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+test.each(['legacy', 'owner-v1'])('direct batch callers cannot bypass %s claims', async dedupProtocol => {
+  const options = getOptionsWithDefaults({ ...opt, dedupProtocol })
+  const submit = () => sendMessageBatch('mock://jobs', 'jobs', [formatMessage('a', '0', options)], options)
+  await expect(submit()).resolves.toMatchObject({ Successful: [{ MessageId: 'm-0' }], Failed: [] })
+  await expect(submit()).resolves.toMatchObject({
+    Successful: [dedupProtocol === 'legacy'
+      ? { MessageId: 'duplicate', Deduplicated: 'legacy' }
+      : { MessageId: 'm-0', Deduplicated: 'confirmed' }]
+  })
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+test('a repeated direct input id must fail before reserving or sending', async () => {
+  const options = getOptionsWithDefaults(opt)
+  const entries = ['a', 'b'].map(body => formatMessage(body, '0', options))
+  await expect(sendMessageBatch('mock://jobs', 'jobs', entries, options)).rejects.toThrow('Invalid batch entry ID')
+  expect(send).not.toHaveBeenCalled()
+  expect(await redis.get(key('a'))).toBeNull()
+})
+
+test.each([true, false])('direct native batches settle SenderFault=%s without replaying a success', async SenderFault => {
+  const options = getOptionsWithDefaults({ sendRetries: 2 })
+  const entries = ['a', 'b'].map((body, index) => formatMessage(body, index, options))
+  send.mockResolvedValueOnce({
+    Successful: [{ Id: '0', MessageId: 'accepted' }],
+    Failed: [{ Id: '1', SenderFault, Code: 'InternalError' }],
+    $metadata: { attempts: 1 }
+  })
+  const operation = sendMessageBatch('mock://jobs', 'jobs', entries, options)
+  if (SenderFault) {
+    expect(statuses(await operation.catch(e => e))).toEqual(['accepted', 'rejected'])
+  } else {
+    await expect(operation).resolves.toMatchObject({
+      Successful: [{ Id: '0', MessageId: 'accepted' }, { Id: '1', MessageId: 'm-1' }], Failed: []
+    })
+  }
+  const ids = send.mock.calls.map(([input]) => input.Entries.map(entry => entry.Id))
+  expect(ids).toEqual(SenderFault ? [['0', '1']] : [['0', '1'], ['1']])
+})
+
+test.each([true, false])('reusing a prepared entry isolates stale results (accepted=%s)', async positive => {
+  const options = getOptionsWithDefaults(opt)
+  const entry = formatMessage('a', '0', options)
+  const submit = () => sendMessageBatch('mock://jobs', 'jobs', [entry], options)
+  const releases = []
+  const hold = () => new Promise(resolve => {
+    const started = resolve
+    send.mockImplementationOnce(() => new Promise(resolve => {
+      releases.push(resolve)
+      started()
+    }))
+  })
+  const firstStarted = hold()
+  const secondStarted = hold()
+  const first = submit().catch(error => error)
+  await firstStarted
+  await redis.del(key('a'))
+  const second = submit()
+  await secondStarted
+  const current = await redis.get(key('a'))
+  releases[0](positive ? { Successful: [{ Id: '0', MessageId: 'old' }] } : refusal())
+  await first
+  const afterOld = await redis.get(key('a'))
+  releases[1]({ Successful: [{ Id: '0', MessageId: 'new' }] })
+  await second
+  expect(afterOld).toBe(current)
+  expect(await redis.get(key('a'))).toMatch(/:accepted:new$/)
+  expect(entry.MessageAttributes.QdoneDeduplicationOwner).toBeUndefined()
+})
+
+test('a direct caller cannot supply an owner token or omit the external dedup key', async () => {
+  const options = getOptionsWithDefaults(opt)
+  const entry = formatMessage('a', '0', options)
+  const submit = () => sendMessageBatch('mock://jobs', 'jobs', [entry], options)
+  entry.MessageAttributes.QdoneDeduplicationOwner = { DataType: 'String', StringValue: 'a'.repeat(32) }
+  await expect(submit()).rejects.toThrow('Reserved deduplication owner')
+  delete entry.MessageAttributes
+  await expect(submit()).rejects.toThrow('Missing deduplication ID')
+  expect(send).not.toHaveBeenCalled()
+})
+
+test('implicit legacy direct claims leave FIFO followers untouched and finish independent groups', async () => {
+  const options = getOptionsWithDefaults({ ...opt, fifo: true })
+  delete options.dedupProtocol
+  const entries = ['waiting', 'follower', 'independent'].map((command, index) =>
+    formatMessage(command, index, options, { groupId: index === 2 ? 'other' : 'first' }))
+  await redis.set(key('waiting'), 'owner-v1:' + 'a'.repeat(32) + ':0:pending:', 'EX', 300)
+  const error = await sendMessageBatch('mock://jobs', 'jobs', entries, options).catch(e => e)
+  expect(statuses(error)).toEqual(['unknown', 'notAttempted', 'accepted'])
+  expect(send.mock.calls[0][0].Entries.map(row => row.Id)).toEqual(['2'])
+  expect(await redis.get(key('follower'))).toBeNull()
 })

@@ -1,6 +1,6 @@
 {
   "name": "qdone",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "A distributed scheduler for SQS",
   "type": "module",
   "main": "./index.js",
