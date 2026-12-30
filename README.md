@@ -420,6 +420,48 @@ Use one `processMessages` call with a queue list per process. With multiple call
 deletes separately from tracked jobs, which can leave the indexes while another pass still awaits a reply.
 A drained worker can have historical rejected or unknown deletes. Inspect those outcomes separately.
 
+### Closing receive intake
+
+For a planned stop, set `drainPendingReceives: true` on the concurrent consumer
+or use `qdone worker --drain-pending-receives`. A successful late poll still runs
+its callback or serial command and follows the usual acknowledgment path. Budget
+for the long poll, the work and final maintenance. The default cancellation
+behavior remains available without managed intake. `--drain` alone means exit
+when no work remains.
+
+A supervisor can start a worker closed and pause or resume it. For
+`processMessages` and the serial `listen` API, pass a cheap synchronous
+`receivePermit()` returning exactly `true` only while the worker has permission.
+Throws, promises and all other results close intake. Check local state refreshed
+outside the receive loop. The serial API reports `paused: true` when blocked.
+Do not conclude the queue is empty. Both engines check before a new receive and
+again inside every SDK transport attempt. Managed intake also drains pending
+receives on shutdown. A new permission cannot undo shutdown. Discovery and
+maintenance are separate from receiving.
+
+For the CLI, supply `--receive-permit-file /run/example/worker-1.json`, one
+private local path per worker. Each launch emits a fresh `workerId` in a
+`RECEIVE_PERMIT_REQUIRED` JSON event on stderr. The supervisor must verify the
+launch, then atomically replace the file with a JSON record like this one,
+using the actual ID and a short absolute expiry in Unix **milliseconds**.
+
+```json
+{"workerId":"<launch ID>","sequence":1,"accepting":true,"expiresAt":1800000000000}
+```
+
+Use a strictly higher nonnegative safe integer sequence for every renewal,
+pause (`accepting: false`) and resume. An observed grant for another launch
+supersedes an admitted worker permanently. QDone never writes or clears the
+record. Keep the file under 1 KiB in a trusted supervisor-owned directory on
+local storage with read-only access for the worker. A missing, unreadable,
+malformed or expired grant stops new polls. Restart requires a fresh grant.
+
+The supervisor owns authorization, expiry, ordering of writes and recovery.
+Closing intake cannot cancel a request handed to the transport. Let outstanding
+work finish and verify settlement or durable recovery before retiring a worker.
+A missing response, forced termination or failed acknowledgment can still lead
+to redelivery. Make effects idempotent and track their durable outcome separately.
+
 ## Worker Shutdown Behavior
 
 Send a SIGTERM or SIGINT to qdone and it will exit successfully after any running jobs complete. A second SIGTERM or SIGINT will immediately kill the entire process group, including any running jobs.
@@ -599,6 +641,7 @@ If a queue name ends with the * (wildcard) character, worker will listen on all 
     --empty-receive-backoff-seconds number
                               Cap on the wait after an empty receive, 1 to 120 seconds. Receive
                               errors keep the escalating backoff.
+    --receive-permit-file     Path to a local supervisor grant for this launch
     --drain-pending-receives  On shutdown, wait for in-flight receives and run the jobs they return
                               instead of cancelling them.
     --drain                   Run until no more work is found and quit. NOTE: if used with

@@ -105,6 +105,10 @@ export function getOptionsWithDefaults (options) {
   // For API invocations don't force caller to supply default options
   if (!options) options = {}
 
+  if (options.receivePermit !== undefined && typeof options.receivePermit !== 'function') {
+    throw new Error('receivePermit must be a function.')
+  }
+
   // Activate DLQ if any sub-option is set. Use ?? so that undefined (not
   // passed) falls through to the default, while explicit false is preserved.
   const hasDlqSubOption = !!(options['dlq-suffix'] || options['dlq-after'] || options['dlq-name'] || options.dlqSuffix || options.dlqAfter || options.dlqName)
@@ -146,11 +150,12 @@ export function getOptionsWithDefaults (options) {
     tags: options.tags || undefined,
 
     // Worker
+    receivePermit: options.receivePermit,
     waitTime: options.waitTime || options['wait-time'] || process.env.QDONE_WAIT_TIME || defaults.waitTime,
     killAfter: options.killAfter || options['kill-after'] || process.env.QDONE_KILL_AFTER || defaults.killAfter,
     archive: options.archive || process.env.QDONE_ARCHIVE === 'true' || defaults.archive,
     activeOnly: options.activeOnly || options['active-only'] || process.env.QDONE_ACTIVE_ONLY === 'true' || defaults.activeOnly,
-    drainPendingReceives: options.drainPendingReceives === true || options['drain-pending-receives'] === true ||
+    drainPendingReceives: !!options.receivePermit || options.drainPendingReceives === true || options['drain-pending-receives'] === true ||
       process.env.QDONE_DRAIN_PENDING_RECEIVES === 'true',
     batchLimit: firstGiven(options.batchLimit, options['batch-limit'], envInteger('QDONE_BATCH_LIMIT'), defaults.batchLimit),
     emptyReceiveBackoffSeconds: firstGiven(
