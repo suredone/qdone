@@ -74,7 +74,7 @@ describe('qdone pending receives during shutdown', () => {
   })
 
   /** @param {boolean} drainPendingReceives @returns {Promise<void>} */
-  async function start (drainPendingReceives) {
+  async function start (drainPendingReceives, receivePermit) {
     worker = consumer.processMessages(['logs.fifo'], callback, {
       prefix: 'shutdown-test_',
       fifo: true,
@@ -83,10 +83,11 @@ describe('qdone pending receives during shutdown', () => {
       killAfter: 3600,
       externalDedup: false,
       disableLog: true,
-      drainPendingReceives
+      drainPendingReceives,
+      receivePermit
     })
     await jest.advanceTimersByTimeAsync(350)
-    expect(consumer.getShutdownStatus().receives).toBe(1)
+    if (!receivePermit) expect(consumer.getShutdownStatus().receives).toBe(1)
   }
 
   afterEach(async () => {
@@ -97,6 +98,25 @@ describe('qdone pending receives during shutdown', () => {
     await Promise.all([worker, shutdown])
     jest.useRealTimers()
     jest.restoreAllMocks()
+  })
+
+  it('boots closed, resumes, then drains a late receive even if authority expired', async () => {
+    let allowed = false
+    await start(false, () => allowed)
+    expect(consumer.getShutdownStatus().receives).toBe(0)
+    allowed = true
+    await jest.advanceTimersByTimeAsync(300)
+    expect(consumer.getShutdownStatus().receives).toBe(1)
+    allowed = false
+    const shutdown = consumer.requestShutdown()
+    expect(aborted).toBe(false)
+    receive.resolve({ Messages: [message('accepted')] })
+    callbackGate.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    await shutdown
+    expect(callback).toHaveBeenCalledTimes(1)
+    expect(deleted).toEqual(['accepted'])
+    expect(consumer.getShutdownStatus().receives).toBe(0)
   })
 
   it('drains and deletes a response delivered after shutdown instead of abandoning its messages', async () => {

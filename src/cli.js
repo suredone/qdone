@@ -12,6 +12,7 @@ import chalk from 'chalk'
 
 import { QueueDoesNotExist } from '@aws-sdk/client-sqs'
 import { defaults, setupAWS, setupVerbose, getOptionsWithDefaults } from './defaults.js'
+import { filePermit } from './receivePermitFile.js'
 import { shutdownCache } from './cache.js'
 import { withSentry } from './sentry.js'
 
@@ -325,6 +326,7 @@ export async function worker (argv, testHook) {
     { name: 'active-only', type: Boolean, description: 'Listen only to queues with pending messages.' },
     { name: 'batch-limit', type: Number, description: 'Maximum messages per SQS receive, 1 to 10 [default: 10]' },
     { name: 'empty-receive-backoff-seconds', type: Number, description: 'Cap on the wait after an empty receive, 1 to 120 seconds. Receive errors keep the escalating backoff.' },
+    { name: 'receive-permit-file', type: String, description: 'Require a current local supervisor grant for this worker before each receive.' },
     { name: 'drain-pending-receives', type: Boolean, description: 'On shutdown, wait for in-flight receives and run the jobs they return instead of cancelling them.' },
     { name: 'drain', type: Boolean, description: 'Run until no more work is found and quit. NOTE: if used with  --wait-time 0, this option will not drain queues.' },
     { name: 'archive', type: Boolean, description: 'Does not run jobs, just prints commands to stdout. Use this flag for draining a queue and recording the commands that were in it.' },
@@ -369,6 +371,9 @@ export async function worker (argv, testHook) {
   setupAWS(options)
   const { listen: originalListen, requestShutdown } = await import('./worker.js')
   const listen = testHook || originalListen
+  if ('receive-permit-file' in options) {
+    options.receivePermit = filePermit(options['receive-permit-file'])
+  }
 
   let jobCount = 0
   let jobsSucceeded = 0
@@ -418,6 +423,11 @@ export async function worker (argv, testHook) {
       return delay(roundDelay).then(workLoop)
     }
 
+    if (result.paused) {
+      if (shutdownRequested) return
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return workLoop()
+    }
     const ranJob = (result.jobsSucceeded + result.jobsFailed) > 0
     jobCount += result.jobsSucceeded + result.jobsFailed
     jobsFailed += result.jobsFailed

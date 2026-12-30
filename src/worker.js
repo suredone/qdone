@@ -4,10 +4,10 @@
 
 import {
   ChangeMessageVisibilityCommand,
-  ReceiveMessageCommand,
   DeleteMessageCommand,
   QueueDoesNotExist
 } from '@aws-sdk/client-sqs'
+import { IntakeClosed, mayReceive, receiveCommand } from './receiveIntake.js'
 import { exec } from 'child_process' // node:child_process
 import treeKill from 'tree-kill'
 import chalk from 'chalk'
@@ -23,6 +23,7 @@ const debug = Debug('qdone:worker')
 
 // Global flag for shutdown request
 let shutdownRequested = false
+const stopping = () => shutdownRequested
 
 export function requestShutdown () {
   shutdownRequested = true
@@ -188,6 +189,7 @@ export async function executeJob (job, qname, qrl, opt) {
 //
 export async function pollForJobs (qname, qrl, opt) {
   debug('pollForJobs')
+  if (!mayReceive(opt, stopping)) return { paused: true }
   const params = {
     AttributeNames: ['All'],
     MaxNumberOfMessages: 1,
@@ -196,10 +198,18 @@ export async function pollForJobs (qname, qrl, opt) {
     VisibilityTimeout: 30,
     WaitTimeSeconds: opt.waitTime
   }
-  const response = await getSQSClient().send(new ReceiveMessageCommand(params))
+  let response
+  try {
+    response = await getSQSClient().send(receiveCommand(params, opt, stopping))
+  } catch (error) {
+    if (error instanceof IntakeClosed) return { paused: true }
+    throw error
+  }
   debug('sqs.receiveMessage.then', response)
-  if (shutdownRequested) return { noJobs: 0, jobsSucceeded: 0, jobsFailed: 0 }
-  if (response.Messages) {
+  if (shutdownRequested && !opt.drainPendingReceives && !opt.receivePermit) {
+    return { noJobs: 0, jobsSucceeded: 0, jobsFailed: 0 }
+  }
+  if (response.Messages?.length) {
     const job = response.Messages[0]
     if (opt.verbose) console.error(chalk.blue('  Found job ' + job.MessageId))
     return executeJob(job, qname, qrl, opt)
@@ -213,6 +223,8 @@ export async function pollForJobs (qname, qrl, opt) {
 //
 export async function listen (queues, options) {
   const opt = getOptionsWithDefaults(options)
+  if (shutdownRequested) return { noJobs: 0, jobsSucceeded: 0, jobsFailed: 0 }
+  if (!mayReceive(opt, stopping)) return { paused: true }
   debug({ opt, options })
   // Function to listen to all queues in order
   async function oneRound (queues) {
@@ -228,7 +240,9 @@ export async function listen (queues, options) {
       }
       try {
         // Aggregate the results
-        const { noJobs, jobsSucceeded, jobsFailed } = await pollForJobs(qname, qrl, opt)
+        const result = await pollForJobs(qname, qrl, opt)
+        if (result.paused) return { ...stats, paused: true }
+        const { noJobs, jobsSucceeded, jobsFailed } = result
         stats.noJobs += noJobs
         stats.jobsFailed += jobsFailed
         stats.jobsSucceeded += jobsSucceeded
