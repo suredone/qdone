@@ -400,6 +400,26 @@ The output examples in this readme assume you are running qdone from an interact
 
 Each field in the above JSON except `event` and `timestamp` is optional and only appears when it contains data. Note that log events other than `JOB_FAILED` may be added in the future. Also note that warnings and errors not in the above JSON format will appear on stderr.
 
+### Concurrent worker delete results
+
+For `processMessages`, commit the business effect or assign durable recovery before the callback resolves.
+A successful callback makes the message eligible for deletion. A missing or ambiguous delete can still lead to
+redelivery. Use durable operation identity to avoid repeating completed effects and reconcile uncertain writes.
+
+The optional asynchronous `onDeleteResult({ queueName, messageId, delivery, status })` option receives one
+result per attempted receipt. The delivery fingerprint is the first 32 hex characters of SHA-256 over the
+receipt handle. Keep application identifiers private. A single matching success is `confirmed`, a single
+explicit error is `rejected`, and missing, conflicting or lost results are `unknown`. An SDK retry can
+conceal success on an earlier attempt. Even a confirmed delete only describes the handle presented.
+The handler runs after the SQS response and cannot veto a delete. Bound its latency and resolve only after
+recording the outcome. Handler failure is reported at shutdown without retrying any business operation.
+
+Use one `processMessages` call with a queue list per process. With multiple calls,
+`getShutdownStatus()` reports only the last executor. Its fields include `pendingDeletes` through settlement and cleanup, plus cumulative
+`confirmedDeletes`, `rejectedDeletes`, `unknownDeletes` and `deleteHandoffFailures`. Count pending
+deletes separately from tracked jobs, which can leave the indexes while another pass still awaits a reply.
+A drained worker can have historical rejected or unknown deletes. Inspect those outcomes separately.
+
 ### Closing receive intake
 
 For a planned stop, set `drainPendingReceives: true` on the concurrent consumer
