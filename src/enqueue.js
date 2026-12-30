@@ -21,6 +21,7 @@ import {
   normalizeDLQName
 } from './qrlCache.js'
 import { getSQSClient } from './sqs.js'
+import { notifySend } from './sendNotifications.js'
 import {
   addDedupParamsToMessage,
   dedupShouldEnqueue,
@@ -31,6 +32,7 @@ import { ExponentialBackoff } from './exponentialBackoff.js'
 import { redactCacheUri } from './sentry.js'
 
 const debug = Debug('qdone:enqueue')
+const pendingCacheWrites = Symbol('pendingCacheWrites')
 
 export function getDLQParams (queue, opt) {
   const dqname = normalizeDLQName(queue, opt)
@@ -245,6 +247,7 @@ export async function sendMessage (qrl, queue, command, opt, messageOptions) {
   const send = async (attemptNumber) => {
     cmd.input.attemptNumber = attemptNumber
     const data = await client.send(cmd)
+    notifySend(params, data)
     debug('sendMessage returned', data)
     return data
   }
@@ -286,7 +289,12 @@ export async function sendMessageBatch (qrl, queue, messages, opt) {
   // See which messages we even have to send
   if (opt.externalDedup) {
     const promises = params.Entries.map(async m => ({ m, shouldEnqueue: await dedupShouldEnqueue(m, opt) }))
-    const results = await Promise.all(promises)
+    const results = await Promise.all(promises).catch(error => {
+      // Let the first rejection reach the caller before a later failure can
+      // replace it, but retain its sibling writes until the outer drain.
+      opt[pendingCacheWrites]?.push(Promise.allSettled(promises))
+      throw error
+    })
     params.Entries = results.filter(({ shouldEnqueue }) => shouldEnqueue).map(({ m }) => m)
     if (!params.Entries.length) {
       const result = {
@@ -310,6 +318,7 @@ export async function sendMessageBatch (qrl, queue, messages, opt) {
   const send = async (attemptNumber) => {
     debug({ sendMessageBatchSend: { attemptNumber, params } })
     const data = await client.send(cmd)
+    notifySend(params, data)
     return data
   }
   const shouldRetry = async (result, error) => {
@@ -475,6 +484,9 @@ export async function enqueueBatch (pairs, options) {
   if (opt.sentryDsn) {
     setExtra({ qdoneOperation: 'enqueueBatch', args: { pairs, opt: redactCacheUri(opt) } })
   }
+  if (options?.waitForSiblings === true) opt[pendingCacheWrites] = []
+  const createPromises = []
+  const extraFlushPromises = []
   try {
     const allResults = []
     // Find unique queues so we can pre-fetch qrls. We do this so that all
@@ -487,7 +499,6 @@ export async function enqueueBatch (pairs, options) {
     const uniqueQnames = new Set(normalizedPairs.map(p => p.qname))
 
     // Prefetch qrls / create queues in parallel, building a reverse map for cache invalidation
-    const createPromises = []
     const qrlToQname = new Map()
     for (const qname of uniqueQnames) {
       createPromises.push(
@@ -509,7 +520,6 @@ export async function enqueueBatch (pairs, options) {
     }
 
     // And flush any remaining messages
-    const extraFlushPromises = []
     for (const qrl in sendBuffer) {
       extraFlushPromises.push(flushMessages(qrl, qrlToQname.get(qrl), opt, sendBuffer))
     }
@@ -522,6 +532,11 @@ export async function enqueueBatch (pairs, options) {
     debug({ initialFlushTotal, extraFlushTotal, totalFlushed })
     return { numFlushed: totalFlushed, results: allResults }
   } catch (e) {
+    // The worker can close shared clients as soon as its callback returns.
+    if (opt[pendingCacheWrites]) {
+      await Promise.allSettled([...createPromises, ...extraFlushPromises])
+      await Promise.all(opt[pendingCacheWrites])
+    }
     console.log(e)
     throw e
   }

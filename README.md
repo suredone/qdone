@@ -166,6 +166,26 @@ await enqueueBatch(
 )
 ```
 
+### Accepted send notifications
+
+To refresh discovery sooner, subscribe locally with Node's `diagnostics_channel`.
+A successful transport response can publish one `qdone:accepted` event containing
+the queue URL for immediate messages, and one `qdone:delayed` event containing
+`{ queueUrl, delays }` for positive per-message delays in seconds. Keep URLs within
+the application. Subscribers must catch their own errors and bound asynchronous
+work. QDone does not wait for observers or contact an external cache for them.
+
+Only uncontradicted successful entries with broker message IDs are included.
+A partial batch can notify before the call rejects. A local duplicate does not
+publish. A missing hint must leave regular discovery in place. An accepted send
+does not establish a new FIFO delivery, visibility, or a completed operation.
+
+For a worker that closes shared clients on callback exit, pass
+`{ waitForSiblings: true }` to `enqueueBatch`. A failed queue lookup or flush
+then waits for already-started siblings to settle before rejecting with the
+first error. This does not cancel or replay sibling sends. Calls without the
+option keep the usual fail-fast response.
+
 ### Failed jobs
 
 A command fails if it finishes with a non-zero exit code:
