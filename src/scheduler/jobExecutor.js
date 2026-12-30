@@ -71,6 +71,9 @@ export class JobExecutor {
       jobsKilled: 0,
       jobsSkipped: 0
     }
+    this.strictGroups = new Map()
+    this.reconciledEffects = 0
+    this.heldReceipts = 0
     this.executionPromises = new Set()
     this.killEscalationPromises = new Set()
     this.maintainPromises = new Set()
@@ -133,6 +136,8 @@ export class JobExecutor {
       waitingJobs: this.stats.waitingJobs,
       runningJobs: this.stats.runningJobs,
       trackedBatches: this.executionPromises.size,
+      heldReceipts: this.heldReceipts,
+      reconciledEffects: this.reconciledEffects,
       pendingKillEscalations: this.killEscalationPromises.size,
       maintenancePasses: this.maintainPromises.size,
       trackedJobs: this.jobs.length,
@@ -820,7 +825,7 @@ export class JobExecutor {
   /** @returns {void} */
   cleanupFinishedJobs () {
     this.jobs = this.jobs.filter(job => {
-      if (job.status === 'deleting' || job.status === 'failed') {
+      if (job.status === 'deleting' || job.status === 'failed' || job.status === 'held') {
         debug('removed', job.message.MessageId)
         // Accounting
         if (this.jobsByMessageId[job.message.MessageId] === job) {
@@ -887,7 +892,61 @@ export class JobExecutor {
     return job
   }
 
-  async runJob (job) {
+  holdReceipt (job) {
+    if (job.status === 'abandoned') return
+    if (job.status === 'waiting') {
+      this.stats.activeJobs--
+      this.stats.waitingJobs--
+    }
+    job.status = 'held'
+    this.stats.jobsSkipped++
+    this.heldReceipts++
+  }
+
+  async claimStrictJob (job, messageGroupId) {
+    const { MessageId: messageId, ReceiptHandle: handle } = job.message
+    if (![messageId, handle, messageGroupId].every(value => typeof value === 'string' && value.trim())) return
+    try {
+      const decision = await this.opt.strictFifo({ queueName: job.qname, messageId, messageGroupId, payload: job.payload })
+      // Snapshot the authorization before visibility or callback awaits.
+      const status = decision?.status
+      if (status === 'completed') return { status }
+      if (status === 'ready') {
+        const commit = decision.commit
+        if (typeof commit === 'function') return { status, commit: result => Reflect.apply(commit, decision, [result]) }
+      }
+    } catch {
+      // An unreadable claim may already own the effect. Leave it to application recovery.
+    }
+  }
+
+  async runStrictGroup (groupId, jobs) {
+    // A receive can overlap another batch on this executor. Across lanes and processes
+    // only the application's durable predecessor check can establish eligibility.
+    const key = JSON.stringify([jobs[0].qrl, typeof groupId === 'string' ? groupId : null])
+    const previous = this.strictGroups.get(key)
+    const execution = Promise.resolve(previous).then(async predecessor => {
+      let eligible = !previous || predecessor === true
+      for (const job of jobs) {
+        const claim = eligible && job.status === 'waiting' && await this.claimStrictJob(job, groupId)
+        if (!claim || job.status !== 'waiting') {
+          this.holdReceipt(job)
+          eligible = false
+          continue
+        }
+        eligible = await this.runJob(job, claim)
+      }
+      return eligible
+    })
+    this.strictGroups.set(key, execution)
+    try {
+      await execution
+    } finally {
+      if (this.strictGroups.get(key) === execution) this.strictGroups.delete(key)
+    }
+  }
+
+  async runJob (job, claim) {
     if (job.status === 'abandoned') return
     try {
       if (this.opt.verbose) {
@@ -936,10 +995,30 @@ export class JobExecutor {
           await this.registerInlineExecution(job)
         }
       }
-      job.callbackEntered = true
-      const result = await job.callback(queue, job.payload, attributes)
-      if (job.killed) throw new Error('Job callback resolved after process termination was requested')
-      debug('executeJob callback finished', { payload: job.payload, result })
+      if (claim?.status === 'completed') {
+        this.reconciledEffects++
+      } else {
+        job.callbackEntered = true
+        const result = await job.callback(queue, job.payload, attributes)
+        if (job.killed) throw new Error('Job callback resolved after process termination was requested')
+        if (claim) {
+          // A finished child cannot own the PID while an inline commit is pending.
+          delete job.pid
+          delete job.executionMode
+          await this.registerInlineExecution(job)
+          let committed
+          try {
+            committed = await claim.commit(result)
+          } catch {
+            // The application must reconcile an unknown commit before the next attempt.
+          }
+          if (committed !== true || job.visibilityLost) {
+            this.holdReceipt(job)
+            return false
+          }
+        }
+        debug('executeJob callback finished', { payload: job.payload, result })
+      }
       if (this.opt.verbose) {
         console.error(chalk.green('SUCCESS'), job.payload)
       }
@@ -964,10 +1043,12 @@ export class JobExecutor {
         }))
       }
       this.stats.jobsSucceeded++
-    } catch (err) {
+      return true
+    } catch (error) {
       job.status = 'failed'
       this.stats.jobsFailed++
-      // Fail path for job execution
+      // An arbitrary application rejection must not interrupt group recovery.
+      const err = claim ? 'Strict FIFO execution failed' : error
       if (this.opt.verbose) {
         console.error(chalk.red('FAILED'), job.payload)
         console.error(chalk.blue('  error : ') + err)
@@ -1035,6 +1116,10 @@ export class JobExecutor {
       const groupId = job.message?.Attributes?.MessageGroupId
       if (!groups.has(groupId)) groups.set(groupId, [])
       groups.get(groupId).push(job)
+    }
+    if (this.opt.strictFifo) {
+      await Promise.all([...groups].map(([id, group]) => this.runStrictGroup(id, group)))
+      return
     }
     await Promise.all([...groups.values()].map(async group => {
       for (const job of group) await this.runJob(job)

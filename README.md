@@ -323,6 +323,39 @@ reconciliation still govern recovery, without a durable cross-receipt effect-ord
 or exactly-once guarantee. This fence does not establish a confirmed lease when
 no error is returned. The legacy `worker` implementation is unchanged.
 
+### Committed FIFO predecessors
+
+For dedicated concurrent `processMessages()` FIFO consumers, pass an async
+`strictFifo({ queueName, messageId, messageGroupId, payload })` function. This
+is an application contract. The application must atomically check the current
+worker generation and committed predecessors, and reserve the operation before
+saying it is ready. Use a stable operation key and sequence from the workload
+across ordinary, retry and dead-letter queues. Broker delivery IDs can change.
+
+* Return `{ status: 'ready', commit }` for an eligible operation. The callback
+  runs once on this attempt. QDone then awaits `commit(callbackResult)`. Return
+  exactly `true` only after the effect is durably confirmed.
+* Return `{ status: 'completed' }` only for a verified prior effect. QDone may
+  delete this delivery without invoking the callback.
+* Return `{ status: 'blocked' }` for gaps, conflicting ownership or uncertainty.
+  Missing decisions, failed claims, callback exceptions and unconfirmed commits
+  also stop this group. Unresolved receipts remain undeleted for normal recovery.
+  Unrelated groups can continue. A lost delete reply can still lead to redelivery.
+
+QDone serializes overlapping batches per queue and group within one executor.
+`heldReceipts` counts locally withheld entries, including followers. Failed
+callbacks and lost receipts have separate existing counters. `reconciledEffects`
+counts verified completions skipped before delete. Neither counter proves deletion.
+Bound both hooks and make effects idempotent. The application must fence stale
+owners and reconcile interrupted claims, unknown outcomes and permanently missing
+predecessors, including a failure between claim and callback entry. Shutdown waits
+for these hooks. QDone never advances a durable sequence or replays a message.
+
+Before enabling, drain or fence every incompatible consumer of these workflows,
+including old binaries and the legacy worker. Keep the same fence during rollback.
+There is no CLI activation. Standard queues and FIFO workloads without this option
+keep their usual behavior, including continued FIFO callbacks after a failure.
+
 ### Dynamically removing queues
 
 If you have workers listening on a dynamic number of queues, then any idle queues will negatively impact how quickly jobs can be dequeued and/or increase the number of unecessary API calls. You can discover which queues are idle using the `idle-queues` command:
