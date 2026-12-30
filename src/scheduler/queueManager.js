@@ -119,8 +119,9 @@ export class QueueManager {
     const filteredPairs = pairs
       // first failed
       .filter(({ qname, qrl }) => {
-        const suf = this.opt.failSuffix + (this.opt.fifo ? '.fifo' : '')
-        const isFailQueue = qname.slice(-suf.length) === suf
+        // A wildcard can discover FIFO queues even when FIFO-only mode is off.
+        const { failSuffix, fifo } = this.opt
+        const isFailQueue = qname.endsWith(failSuffix + '.fifo') || (!fifo && qname.endsWith(failSuffix))
         return this.opt.includeFailed ? true : !isFailQueue
       })
       // next fifo
