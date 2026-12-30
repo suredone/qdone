@@ -237,95 +237,56 @@ export async function deleteQueue (qname, qrl, opt) {
 }
 
 /**
- * Processes a queue and its fail and delete queue, treating them as a unit.
+ * Treat a queue and its failed and dead queues as a unit, including orphaned siblings.
  */
-export async function processQueueSet (qname, qrl, opt) {
-  const isFifo = qname.endsWith('.fifo')
-  const normalizeOptions = Object.assign({}, opt, { fifo: isFifo })
-
-  // Generate DLQ name/url
-  const dqname = normalizeDLQName(qname, normalizeOptions)
-  const dqrl = normalizeDLQName(dqname, normalizeOptions)
-
-  // Generate fail queue name/url
-  const fqname = normalizeFailQueueName(qname, normalizeOptions)
-  const fqrl = normalizeFailQueueName(fqname, normalizeOptions)
-
-  debug({ qname, qrl, dqname, dqrl, fqname, fqrl })
-
-  // Idle check
-  const qresult = await checkIdle(qname, qrl, opt)
-  const fqresult = await checkIdle(fqname, fqrl, opt)
-  const dqresult = await checkIdle(dqname, dqrl, opt)
-  debug({ qresult, fqresult, dqresult })
-
-  // Start building return value
-  const result = Object.assign(
-    {
-      queue: qname,
-      idle: (
-        qresult.idle &&
-        (!fqresult.exists || fqresult.idle) &&
-        (!fqresult.exists || dqresult.idle)
-      ),
-      apiCalls: {
-        SQS: qresult.apiCalls.SQS + fqresult.apiCalls.SQS + dqresult.apiCalls.SQS,
-        CloudWatch: qresult.apiCalls.CloudWatch + fqresult.apiCalls.CloudWatch + dqresult.apiCalls.CloudWatch
-      }
-    }
-  )
-
-  // Queue is idle
-  if (qresult.idle && opt.verbose) console.error(chalk.blue('Queue ') + qname.slice(opt.prefix.length) + chalk.blue(' has been ') + 'idle' + chalk.blue(' for the last ') + opt.idleFor + chalk.blue(' minutes.'))
-  if (fqresult.idle && opt.verbose) console.error(chalk.blue('Queue ') + fqname.slice(opt.prefix.length) + chalk.blue(' has been ') + 'idle' + chalk.blue(' for the last ') + opt.idleFor + chalk.blue(' minutes.'))
-  if (dqresult.idle && opt.verbose) console.error(chalk.blue('Queue ') + dqname.slice(opt.prefix.length) + chalk.blue(' has been ') + 'idle' + chalk.blue(' for the last ') + opt.idleFor + chalk.blue(' minutes.'))
-
-  // Delete if all are idle
-  const canDelete = (
-    (qresult.idle || qresult.exists === false) &&
-    (fqresult.idle || fqresult.exists === false) &&
-    (dqresult.idle || dqresult.exists === false)
-  )
-  debug({ canDelete })
-
-  if (opt.delete && canDelete) {
-    // Normal
-    const qdresult = await (async () => {
-      debug({ qresult })
-      try {
-        if (qresult.idle) return deleteQueue(qname, qrl, opt)
-      } catch (e) {
-        if (!(e instanceof QueueDoesNotExist)) throw e
-      }
-    })()
-    if (qdresult) { result.apiCalls.SQS += qdresult.apiCalls.SQS }
-    debug({ qdresult })
-
-    // Fail
-    const fqdresult = await (async () => {
-      debug({ fqresult })
-      try {
-        if (fqresult.idle) return deleteQueue(fqname, fqrl, opt)
-      } catch (e) {
-        if (!(e instanceof QueueDoesNotExist)) throw e
-      }
-    })()
-    if (fqdresult) { result.apiCalls.SQS += fqdresult.apiCalls.SQS }
-    debug({ fqdresult })
-
-    // Dead
-    const dqdresult = await (async () => {
-      debug({ dqresult })
-      try {
-        if (dqresult.idle) return deleteQueue(dqname, dqrl, opt)
-      } catch (e) {
-        if (!(e instanceof QueueDoesNotExist)) throw e
-      }
-    })()
-    if (dqdresult) { result.apiCalls.SQS += dqdresult.apiCalls.SQS }
-    debug({ dqdresult })
+export async function processQueueSet (qname, qrl, opt, counts = { vetoed: 0, partial: 0 }) {
+  const normalize = { ...opt, fifo: qname.endsWith('.fifo') }
+  const urlOptions = { ...normalize, prefix: '' }
+  const members = [
+    { name: qname, url: qrl },
+    { name: normalizeFailQueueName(qname, normalize), url: normalizeFailQueueName(qrl, urlOptions) },
+    { name: normalizeDLQName(qname, normalize), url: normalizeDLQName(qrl, urlOptions) }
+  ]
+  const apiCalls = { SQS: 0, CloudWatch: 0 }
+  for (const member of members) {
+    const check = await checkIdle(member.name, member.url, opt)
+    member.exists = check.exists
+    member.idle = check.idle
+    apiCalls.SQS += check.apiCalls.SQS
+    apiCalls.CloudWatch += check.apiCalls.CloudWatch
+    if (check.idle && opt.verbose) console.error(chalk.blue('Queue ') + member.name.slice(opt.prefix.length) + chalk.blue(' has been ') + 'idle' + chalk.blue(' for the last ') + opt.idleFor + chalk.blue(' minutes.'))
   }
 
+  const existing = members.filter(m => m.exists !== false)
+  const idle = existing.length > 0 && existing.every(m => m.exists && m.idle)
+  const result = { queue: qname, idle, apiCalls }
+  if (!opt.delete || !idle) return result
+
+  // Cached absence can also be stale. Verify membership and counts without
+  // the cache, leaving the main queue as close to its deletion as possible.
+  for (const member of [members[1], members[2], members[0]]) {
+    apiCalls.SQS++
+    try {
+      const { result: fresh } = await _cheapIdleCheck(member.name, member.url, opt)
+      if (fresh.exists === member.exists && (!fresh.exists || fresh.idle)) continue
+    } catch (error) {
+      debug('idle recheck failed', error)
+    }
+    counts.vetoed++
+    return { ...result, idle: false }
+  }
+
+  let deleted = 0
+  try {
+    for (const member of existing) {
+      await deleteQueue(member.name, member.url, opt)
+      apiCalls.SQS++
+      deleted++
+    }
+  } catch (error) {
+    if (deleted) counts.partial++
+    throw error
+  }
   return result
 }
 
@@ -373,8 +334,17 @@ export async function idleQueues (queues, options) {
       ).join('\n'))
       console.error()
     }
-    // Check each queue in parallel
-    return Promise.all(filteredEntries.map(e => processQueueSet(e.qname, e.qrl, opt)))
+    // Finish independent sets before reporting totals, even when one delete failed.
+    const counts = { vetoed: 0, partial: 0 }
+    const pending = filteredEntries.map(e => processQueueSet(e.qname, e.qrl, opt, counts))
+    if (!opt.delete) return Promise.all(pending)
+    const sets = await Promise.allSettled(pending)
+    if (opt.verbose || counts.vetoed || counts.partial) {
+      console.error('Idle queue sets: ' + counts.vetoed + ' vetoed, ' + counts.partial + ' partial deletions.')
+    }
+    const failure = sets.find(set => set.status === 'rejected')
+    if (failure) throw failure.reason
+    return sets.map(set => set.value)
   }
 
   // Otherwise, let caller know
