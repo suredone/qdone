@@ -1,3 +1,4 @@
+import os from 'os'
 import { jest } from '@jest/globals'
 import Redis from 'ioredis-mock'
 import { getCacheClient, resetCache } from '../src/cache.js'
@@ -82,6 +83,15 @@ describe('shared activity during cached idle discovery', () => {
     await jest.advanceTimersByTimeAsync(10000)
     expect(manager.getPairs()).toHaveLength(1)
     expect(attributes).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reactivate ordinary cached work between discovery passes', async () => {
+    await redis.setex(key, 90, JSON.stringify({ idle: false, exists: true }))
+    manager.updateIcehouse(url, true)
+    await jest.advanceTimersByTimeAsync(21000)
+    expect(manager.getPairs()).toHaveLength(0)
+    await jest.advanceTimersByTimeAsync(9000)
+    expect(manager.getPairs()).toHaveLength(1)
   })
 
   it('does not reuse a wake after an intermittent hint miss', async () => {
@@ -183,5 +193,64 @@ describe('shared activity during cached idle discovery', () => {
     await first
     expect(manager.getPairs()).toHaveLength(1)
     expect(JSON.parse(await redis.get(key)).wakeId).toBe('new')
+  })
+})
+
+describe('an older outstanding poll cannot cancel a newer hint', () => {
+  it.each([false, true])('preserves error backoff only for failed polls (error %p)', async error => {
+    jest.resetModules()
+    jest.useFakeTimers()
+    jest.spyOn(Math, 'random').mockReturnValue(0.5)
+    jest.spyOn(os, 'freemem').mockReturnValue(1000)
+    jest.spyOn(os, 'totalmem').mockReturnValue(1000)
+    const { SystemMonitor } = await import('../src/scheduler/systemMonitor.js')
+    jest.spyOn(SystemMonitor.prototype, 'measure').mockImplementation(() => {})
+    jest.spyOn(SystemMonitor.prototype, 'reportLatency').mockImplementation(() => {})
+    jest.spyOn(SystemMonitor.prototype, 'getLoad').mockReturnValue(0)
+    const opts = getOptionsWithDefaults({
+      prefix: 'test_',
+      cacheUri: 'redis://fixture.invalid',
+      cachePrefix: 'race:',
+      Redis,
+      activeOnly: true,
+      disableLog: true
+    })
+    const url = 'https://fixture.invalid/test_jobs'
+    const cache = (await import('../src/cache.js')).getCacheClient(opts)
+    const wake = id => cache.setex('race:cheap-idle-check:' + url, 30, JSON.stringify({ idle: false, exists: true, wakeId: id }))
+    let release
+    const waiting = new Promise(resolve => { release = resolve })
+    let polls = 0
+    ;(await import('../src/sqs.js')).setSQSClient({
+      send: async command => {
+        if (command.constructor.name === 'GetQueueUrlCommand') return { QueueUrl: url }
+        if (command.constructor.name !== 'ReceiveMessageCommand') throw new Error('Unexpected request')
+        if (++polls === 1) {
+          await waiting
+          if (error) throw new Error('offline receive failure')
+        }
+        return {}
+      }
+    })
+    const consumer = await import('../src/consumer.js')
+    await wake('first')
+    const running = consumer.processMessages(['jobs'], async () => {}, opts)
+    try {
+      await jest.advanceTimersByTimeAsync(500)
+      expect(polls).toBe(1)
+      await wake('next')
+      await jest.advanceTimersByTimeAsync(10000)
+      expect(polls).toBe(1)
+      release()
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(polls).toBe(error ? 1 : 2)
+    } finally {
+      release()
+      const stopping = consumer.requestShutdown()
+      await jest.advanceTimersByTimeAsync(2000)
+      await Promise.all([running, stopping])
+      jest.restoreAllMocks()
+      jest.useRealTimers()
+    }
   })
 })

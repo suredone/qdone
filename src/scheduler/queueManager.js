@@ -166,7 +166,9 @@ export class QueueManager {
       if (!wakeIds.has(qrl) && this.icehouse[qrl] && this.wakeIds.has(qrl)) wakeIds.set(qrl, this.wakeIds.get(qrl))
     }
     this.wakeIds = wakeIds
-    this.selectedPairs = (this.opt.activeOnly ? activePairs : filteredPairs)
+    this.selectedPairs = this.opt.activeOnly
+      ? activePairs.filter(({ qrl }) => !this.icehouse[qrl])
+      : filteredPairs
 
     // Randomize order
     this.selectedPairs.sort(() => 0.5 - Math.random())
