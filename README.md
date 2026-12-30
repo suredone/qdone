@@ -443,6 +443,30 @@ Use one `processMessages` call with a queue list per process. With multiple call
 deletes separately from tracked jobs, which can leave the indexes while another pass still awaits a reply.
 A drained worker can have historical rejected or unknown deletes. Inspect those outcomes separately.
 
+### Queue-specific concurrent receives
+
+Pass these options to `processMessages`. Names include the full prefix and any FIFO suffix.
+
+- `singleMessageReceiveQueues` is a Set of exact names that should receive only one message at a time.
+  A later receive may still run while an earlier batch executes.
+- `isSingleMessageFastPollQueue(name)` returns a boolean synchronously. A true result limits the
+  receive to one message and caps its wait at five seconds, preserving a shorter wait including
+  explicit `waitTime: 0`. A failed, asynchronous or invalid selector skips that queue for the pass.
+  Short polls can increase requests and cost. Leave this unset for ordinary long polling.
+- An idle consumer with positive residual capacity can reserve one slot even if rounding would
+  give it zero. The exception does not apply while a job or receive is outstanding or any resource
+  factor blocks admission.
+
+For a bounded shutdown on selected queues, pass `pendingReceiveDrain` with a `queues` Set,
+a positive integer `timeoutMs` and a synchronous `allowed()` that must return true both at
+shutdown and when the poll resolves. This takes precedence over a general drain flag and is
+incompatible with managed intake. Other pending receives are cancelled immediately. The
+deadline applies only to pending receives. Started jobs still drain normally.
+
+`getShutdownStatus().cancelledReceives` counts local cancellations including late responses
+declined by policy. SQS may have accepted a receive even if the client stopped waiting. Such
+messages remain subject to visibility expiry and redelivery. Use idempotent handlers.
+
 ### Closing receive intake
 
 For a planned stop, set `drainPendingReceives: true` on the concurrent consumer

@@ -73,8 +73,8 @@ describe('qdone pending receives during shutdown', () => {
     ;(await import('../src/sqs.js')).setSQSClient(sqs)
   })
 
-  /** @param {boolean} drainPendingReceives @returns {Promise<void>} */
-  async function start (drainPendingReceives, receivePermit) {
+  /** @param {boolean} drainPendingReceives @param {Function} [receivePermit] @param {object} [pendingReceiveDrain] @returns {Promise<void>} */
+  async function start (drainPendingReceives, receivePermit, pendingReceiveDrain) {
     worker = consumer.processMessages(['logs.fifo'], callback, {
       prefix: 'shutdown-test_',
       fifo: true,
@@ -84,7 +84,8 @@ describe('qdone pending receives during shutdown', () => {
       externalDedup: false,
       disableLog: true,
       drainPendingReceives,
-      receivePermit
+      receivePermit,
+      pendingReceiveDrain
     })
     await jest.advanceTimersByTimeAsync(350)
     if (!receivePermit) expect(consumer.getShutdownStatus().receives).toBe(1)
@@ -98,6 +99,88 @@ describe('qdone pending receives during shutdown', () => {
     await Promise.all([worker, shutdown])
     jest.useRealTimers()
     jest.restoreAllMocks()
+  })
+
+  function scoped (allowed = () => true) {
+    return { queues: new Set(['shutdown-test_logs.fifo']), timeoutMs: 500, allowed }
+  }
+
+  it('accepts a scoped late response and lets its callback outlive the budget', async () => {
+    await start(false, undefined, scoped())
+    const shutdown = consumer.requestShutdown()
+    expect(aborted).toBe(false)
+    receive.resolve({ Messages: [message('selected')] })
+    await jest.advanceTimersByTimeAsync(700)
+    expect(consumer.getShutdownStatus().activeJobs).toBe(1)
+    expect(aborted).toBe(false)
+    callbackGate.resolve()
+    await jest.advanceTimersByTimeAsync(1500)
+    await shutdown
+    expect(deleted).toEqual(['selected'])
+  })
+
+  it('bounds a stuck receive and never handles or deletes its later result', async () => {
+    await start(false, undefined, scoped())
+    const shutdown = consumer.requestShutdown()
+    await jest.advanceTimersByTimeAsync(499)
+    expect(aborted).toBe(false)
+    await jest.advanceTimersByTimeAsync(1501)
+    expect(aborted).toBe(true)
+    expect(consumer.getShutdownStatus()).toMatchObject({ phase: 'complete', cancelledReceives: 1 })
+    await shutdown
+    receive.resolve({ Messages: [message('expired')] })
+    await jest.advanceTimersByTimeAsync(1)
+    expect(callback).not.toHaveBeenCalled()
+    expect(deleted).toEqual([])
+  })
+
+  it.each(['deny', 'throw', 'promise', 'removed', 'unrelated'])('respects a scoped %s decision despite global drain', async reason => {
+    let grant = true
+    const policy = scoped(() => {
+      if (grant) return true
+      if (reason === 'throw') throw new Error('denied')
+      if (reason === 'promise') return Promise.reject(new Error('denied'))
+      return false
+    })
+    if (reason === 'unrelated') policy.queues.clear()
+    await start(true, undefined, policy)
+    const shutdown = consumer.requestShutdown()
+    expect(aborted).toBe(reason === 'unrelated')
+    if (reason === 'removed') policy.queues.clear()
+    else grant = false
+    receive.resolve({ Messages: [message('cancelled')] })
+    await jest.advanceTimersByTimeAsync(1500)
+    await shutdown
+    expect(callback).not.toHaveBeenCalled()
+    expect(deleted).toEqual([])
+    expect(consumer.getShutdownStatus().cancelledReceives).toBe(1)
+  })
+
+  it('rejects incompatible or malformed policies before receiving', async () => {
+    for (const pendingReceiveDrain of [null, {}, { ...scoped(), timeoutMs: 0 }, { ...scoped(), timeoutMs: 2 ** 31 }]) {
+      await expect(consumer.processMessages([], callback, { pendingReceiveDrain })).rejects.toThrow(/pendingReceiveDrain/)
+    }
+    await expect(consumer.processMessages([], callback, { pendingReceiveDrain: scoped(), receivePermit: () => true })).rejects.toThrow(/receivePermit/)
+    await expect(consumer.processMessages([], callback, { singleMessageReceiveQueues: [] })).rejects.toThrow(/singleMessageReceiveQueues/)
+    await expect(consumer.processMessages([], callback, { isSingleMessageFastPollQueue: true })).rejects.toThrow(/isSingleMessageFastPollQueue/)
+    expect(sqs.send).not.toHaveBeenCalled()
+  })
+
+  it('checks the deadline again if a synchronous decision crosses the budget', async () => {
+    let slow = false
+    let now = 0
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
+    await start(true, undefined, scoped(() => {
+      if (slow) now += 501
+      return true
+    }))
+    const shutdown = consumer.requestShutdown()
+    slow = true
+    receive.resolve({ Messages: [message('late')] })
+    await jest.advanceTimersByTimeAsync(1500)
+    await shutdown
+    expect(callback).not.toHaveBeenCalled()
+    expect(deleted).toEqual([])
   })
 
   it('boots closed, resumes, then drains a late receive even if authority expired', async () => {
