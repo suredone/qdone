@@ -903,29 +903,33 @@ export class JobExecutor {
     this.heldReceipts++
   }
 
+  async claimStrictJob (job, messageGroupId) {
+    const { MessageId: messageId, ReceiptHandle: handle } = job.message
+    if (![messageId, handle, messageGroupId].every(value => typeof value === 'string' && value.trim())) return
+    try {
+      const decision = await this.opt.strictFifo({ queueName: job.qname, messageId, messageGroupId, payload: job.payload })
+      // Snapshot the authorization before visibility or callback awaits.
+      const status = decision?.status
+      if (status === 'completed') return { status }
+      if (status === 'ready') {
+        const commit = decision.commit
+        if (typeof commit === 'function') return { status, commit: result => Reflect.apply(commit, decision, [result]) }
+      }
+    } catch {
+      // An unreadable claim may already own the effect. Leave it to application recovery.
+    }
+  }
+
   async runStrictGroup (groupId, jobs) {
     // A receive can overlap another batch on this executor. Across lanes and processes
     // only the application's durable predecessor check can establish eligibility.
-    const key = JSON.stringify([jobs[0].qrl, groupId])
+    const key = JSON.stringify([jobs[0].qrl, typeof groupId === 'string' ? groupId : null])
     const previous = this.strictGroups.get(key)
     const execution = Promise.resolve(previous).then(async predecessor => {
-      let eligible = (!previous || predecessor === true) && typeof groupId === 'string' && !!groupId
+      let eligible = !previous || predecessor === true
       for (const job of jobs) {
-        let claim
-        if (eligible && job.status === 'waiting') {
-          try {
-            claim = await this.opt.strictFifo({
-              queueName: job.qname,
-              messageId: job.message.MessageId,
-              messageGroupId: groupId,
-              payload: job.payload
-            })
-          } catch {
-            // A failed claim may already own the effect. Leave it to application recovery.
-          }
-        }
-        if (job.status !== 'waiting' ||
-          (claim?.status !== 'completed' && !(claim?.status === 'ready' && typeof claim.commit === 'function'))) {
+        const claim = eligible && job.status === 'waiting' && await this.claimStrictJob(job, groupId)
+        if (!claim || job.status !== 'waiting') {
           this.holdReceipt(job)
           eligible = false
           continue
@@ -1040,10 +1044,11 @@ export class JobExecutor {
       }
       this.stats.jobsSucceeded++
       return true
-    } catch (err) {
+    } catch (error) {
       job.status = 'failed'
       this.stats.jobsFailed++
-      // Fail path for job execution
+      // An arbitrary application rejection must not interrupt group recovery.
+      const err = claim ? 'Strict FIFO execution failed' : error
       if (this.opt.verbose) {
         console.error(chalk.red('FAILED'), job.payload)
         console.error(chalk.blue('  error : ') + err)

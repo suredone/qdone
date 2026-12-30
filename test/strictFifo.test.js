@@ -223,3 +223,49 @@ test('a finished child releases its PID while a commit is pending and a lost lea
   expect(deletes).toEqual([])
   expect(callback).toHaveBeenCalledTimes(1)
 })
+
+test.each([
+  ['missing handle', { ReceiptHandle: ' ' }],
+  ['blank ID', { MessageId: '' }],
+  ['invalid group', { Attributes: { MessageGroupId: ' ' } }]
+])('%s cannot reserve or start an effect', async (_, fields) => {
+  const claim = jest.fn(ready)
+  const executor = start(claim)
+  await run(executor, [{ ...msg('a1'), ...fields }], jest.fn())
+  await executor.shutdown()
+  expect(claim).not.toHaveBeenCalled()
+  expect(deletes).toEqual([])
+})
+
+test('capture a single decision and commit method before the visibility await', async () => {
+  const decision = { status: 'ready', commit: jest.fn(() => false) }
+  const executor = start(() => decision)
+  const prepare = executor.setRunningVisibilityTimeout.bind(executor)
+  executor.setRunningVisibilityTimeout = async job => {
+    decision.status = 'completed'
+    decision.commit = async () => true
+    return prepare(job)
+  }
+  const callback = jest.fn()
+  await run(executor, [msg('a1'), msg('a2')], callback)
+  await executor.shutdown()
+  expect(callback).toHaveBeenCalledTimes(1)
+  expect(deletes).toEqual([])
+})
+
+test('a broken decision or callback rejection cannot strand waiting receipts during logging', async () => {
+  const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    const executor = start(({ payload }) => payload === 'a1'
+      ? { get status () { throw new Error('unreadable') } }
+      : ready(), { disableLog: false })
+    const callback = jest.fn().mockRejectedValue(null)
+    await run(executor, ['a1', 'a2', 'b1', 'b2'].map(id => msg(id)), callback)
+    await executor.shutdown()
+    expect(callback).toHaveBeenCalledTimes(1)
+    expect(deletes).toEqual([])
+    expect(executor.shutdownStatus()).toMatchObject({ waitingJobs: 0, trackedJobs: 0 })
+  } finally {
+    log.mockRestore()
+  }
+})
