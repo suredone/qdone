@@ -236,6 +236,29 @@ Looking for work on test1 (https://sqs.us-east-1.../qdone_test1)
 The worker will listen to each queue for the `--wait-time` period, then start
 over from the beginning.
 
+### Optional active-only wake hints
+
+A publisher sharing the worker's Redis cache may replace an empty observation
+after a confirmed send. At `<cachePrefix>cheap-idle-check:<queueURL>`, store
+`{"idle":false,"exists":true,"wakeId":"<unique ID>"}` for 30 seconds. The next
+normal discovery can select that queue, even during a successful-empty cooldown.
+Reusing an ID does not repeatedly cancel the cooldown. Receive-error backoff
+still applies.
+
+For confirmed per-message timers on standard queues, wrap that whole cache key
+in braces and append `:due`. Use a Redis sorted set with one member per due
+Unix second, scored by that same second. Set a nonempty string at that sorted
+set key plus `:pending` in the same atomic write. Derive the deadline from
+Redis TIME after acceptance, rounding up, and expire both keys after the
+longest delay plus rounding and 150 seconds of grace. Use a prefix without
+braces for Redis Cluster. The worker promotes elapsed seconds to one shared
+wake, discarding hints at least 150 seconds old.
+
+Scheduling and message custody stay with SQS. Missing or evicted hints fall
+back to ordinary discovery. A worker checks the timer marker with the existing
+idle read. Only marked queues need an extra script, with a bounded wait.
+No publisher is required and the worker does not shorten the polling interval.
+
 ### Long running jobs
 
 Workers prevent others from processing their job by automatically extending the
