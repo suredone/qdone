@@ -312,7 +312,7 @@ function knownAcceptance (outcome) {
 const diagnosticCodes = new Set([
   'AccessDenied', 'AccessDeniedException', 'CredentialsProviderError', 'ECONNREFUSED', 'ECONNRESET',
   'EHOSTUNREACH', 'ENOTFOUND', 'ETIMEDOUT', 'InvalidSecurity', 'KmsThrottled', 'MaxRetriesPerRequestError',
-  'QueueDoesNotExist', 'RangeError', 'ReplyError', 'RequestThrottled', 'TimeoutError', 'TypeError'
+  'QueueDeletedRecently', 'QueueDoesNotExist', 'RangeError', 'ReplyError', 'RequestThrottled', 'TimeoutError', 'TypeError'
 ])
 
 function failureContext (phase, error) {

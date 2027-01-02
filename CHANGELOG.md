@@ -1,5 +1,11 @@
 # Changelog
 
+v2.5.1 (January 2027)
+-----------------------
+
+- Enqueue diagnostics identify SQS `QueueDeletedRecently` errors without including
+  the service message. Retry behavior and per-entry outcomes are unchanged.
+
 v2.5.0 (December 2026)
 -----------------------
 

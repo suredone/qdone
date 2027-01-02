@@ -6,6 +6,7 @@ import {
   SendMessageCommand,
   SendMessageBatchCommand,
   QueueDoesNotExist,
+  QueueDeletedRecently,
   RequestThrottled
 } from '@aws-sdk/client-sqs'
 import { mockClient } from 'aws-sdk-client-mock'
@@ -1248,6 +1249,24 @@ describe('enqueue', () => {
 })
 
 describe('enqueueBatch', () => {
+  test('reports a recently deleted queue without retrying creation or exposing the SDK message', async () => {
+    const sqsMock = mockClient(client)
+    setSQSClient(sqsMock)
+    sqsMock.on(GetQueueUrlCommand).rejects(new QueueDoesNotExist({}))
+      .on(CreateQueueCommand).rejects(new QueueDeletedRecently({ message: 'private-queue-detail' }))
+
+    const err = await enqueueBatch([{ queue: 'jobs', command: 'private-command' }], { fifo: true, dlq: true })
+      .catch(error => error)
+
+    expect(err).toBeInstanceOf(EnqueueAcceptanceError)
+    expect(err.failure).toEqual({ phase: 'queue-prepare', code: 'QueueDeletedRecently' })
+    expect(err.message).toContain('queue-prepare (QueueDeletedRecently)')
+    expect(err.outcomes).toEqual([{ Id: '0', status: 'notAttempted' }])
+    expect(err.stack + JSON.stringify(err)).not.toMatch(/private-queue-detail|private-command/)
+    expect(sqsMock).toHaveReceivedCommandTimes(CreateQueueCommand, 1)
+    expect(sqsMock).toHaveReceivedCommandTimes(SendMessageBatchCommand, 0)
+  })
+
   test.each([
     ['CredentialsProviderError', undefined, 'CredentialsProviderError'],
     ['SecretConnectionName', 'redis://user:password@private.invalid', 'Error']
